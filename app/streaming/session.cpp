@@ -40,6 +40,7 @@
 #include <QGuiApplication>
 #include <QCursor>
 #include <QScreen>
+#include <QDateTime>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QQuickOpenGLUtils>
@@ -60,7 +61,8 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clRumbleTriggers,
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
-    Session::clSetAdaptiveTriggers
+    Session::clSetAdaptiveTriggers,
+    Session::clConnectionLossRateUpdate
 };
 
 Session* Session::s_ActiveSession;
@@ -196,6 +198,99 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
         s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
         break;
     }
+}
+
+void Session::clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodMs)
+{
+    Session* session = s_ActiveSession;
+    if (session == nullptr) {
+        return;
+    }
+
+    Q_UNUSED(samplePeriodMs);
+
+    // This callback runs on the video receive thread. Hop to the session's
+    // thread before touching state. The context-object overload makes Qt drop
+    // the invocation if the session is destroyed before it is delivered.
+    QMetaObject::invokeMethod(session, [session, lossPercent]() {
+        session->handleLossRateSample(lossPercent);
+    }, Qt::QueuedConnection);
+}
+
+void Session::handleLossRateSample(int lossPercent)
+{
+    constexpr int kLossThresholdPercent = 5;
+    constexpr int kBadSamplesToDownshift = 2;   // ~6 s at a 3 s sample period
+    constexpr int kGoodSamplesToUpshift = 20;   // ~60 s at a 3 s sample period
+    constexpr qint64 kMinSwitchIntervalMs = 10000;
+    constexpr double kDownshiftFactor = 0.7;
+    constexpr double kUpshiftFactor = 1.3;
+    constexpr int kAbsoluteMinBitrateKbps = 2000;
+
+    const int minBitrateKbps = qMin(kAbsoluteMinBitrateKbps, m_UserBitrateKbps);
+
+    if (m_UserBitrateKbps <= minBitrateKbps) {
+        // Nothing to adapt: the user's bitrate is already at or below the floor.
+        return;
+    }
+
+    if (lossPercent > kLossThresholdPercent) {
+        m_LossGoodStreak = 0;
+        m_LossBadStreak++;
+    }
+    else if (lossPercent == 0) {
+        // The sampling window is 3 s, so 0% is the only observable value below
+        // 1%. Treat a lossless window as satisfying the "<1%" condition.
+        m_LossBadStreak = 0;
+        m_LossGoodStreak++;
+    }
+    else {
+        // Between 1% and 5%: neither bad enough to downshift nor good enough
+        // to upshift, so require a clean run in either direction.
+        m_LossBadStreak = 0;
+        m_LossGoodStreak = 0;
+    }
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_LastBitrateSwitchMs < kMinSwitchIntervalMs) {
+        return;
+    }
+
+    if (m_LossBadStreak >= kBadSamplesToDownshift && m_CurrentBitrateKbps > minBitrateKbps) {
+        const int newBitrate = qMax(minBitrateKbps,
+                                    static_cast<int>(m_CurrentBitrateKbps * kDownshiftFactor));
+        if (newBitrate < m_CurrentBitrateKbps) {
+            applyBitrateChange(newBitrate);
+        }
+    }
+    else if (m_LossGoodStreak >= kGoodSamplesToUpshift && m_CurrentBitrateKbps < m_UserBitrateKbps) {
+        const int newBitrate = qMin(m_UserBitrateKbps,
+                                    static_cast<int>(m_CurrentBitrateKbps * kUpshiftFactor));
+        if (newBitrate > m_CurrentBitrateKbps) {
+            applyBitrateChange(newBitrate);
+        }
+    }
+}
+
+void Session::applyBitrateChange(int newBitrateKbps)
+{
+    const int oldBitrate = m_CurrentBitrateKbps;
+    const int err = LiSendBitrateChange(newBitrateKbps);
+    if (err != 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Runtime bitrate change to %d kbps failed: %d",
+                    newBitrateKbps, err);
+        return;
+    }
+
+    m_CurrentBitrateKbps = newBitrateKbps;
+    m_LastBitrateSwitchMs = QDateTime::currentMSecsSinceEpoch();
+    m_LossBadStreak = 0;
+    m_LossGoodStreak = 0;
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Runtime bitrate changed: %d -> %d kbps (user setting: %d kbps)",
+                oldBitrate, newBitrateKbps, m_UserBitrateKbps);
 }
 
 void Session::clSetHdrMode(bool enabled)
@@ -579,6 +674,11 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_MouseEmulationRefCount(0),
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
+      m_UserBitrateKbps(0),
+      m_CurrentBitrateKbps(0),
+      m_LossBadStreak(0),
+      m_LossGoodStreak(0),
+      m_LastBitrateSwitchMs(0),
       m_AsyncConnectionSuccess(false),
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
@@ -1702,6 +1802,14 @@ bool Session::startConnectionAsync()
                                                                          m_StreamConfig.fps,
                                                                          false);
     }
+
+    // Start runtime bitrate adaptation at the user's configured bitrate. The
+    // host is already encoding at this value, so no initial message is needed.
+    m_UserBitrateKbps = m_StreamConfig.bitrate;
+    m_CurrentBitrateKbps = m_UserBitrateKbps;
+    m_LossBadStreak = 0;
+    m_LossGoodStreak = 0;
+    m_LastBitrateSwitchMs = 0;
 
     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                 &m_VideoCallbacks, &m_AudioCallbacks,

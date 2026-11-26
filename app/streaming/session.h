@@ -224,6 +224,13 @@ private:
     void clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlags, uint8_t typeLeft, uint8_t typeRight, uint8_t *left, uint8_t *right);
 
     static
+    void clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodMs);
+
+    void handleLossRateSample(int lossPercent);
+
+    void applyBitrateChange(int newBitrateKbps);
+
+    static
     int arInit(int audioConfiguration,
                const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
                void* arContext, int arFlags);
@@ -264,6 +271,13 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+
+    // Runtime bitrate adaptation state (Sunshine 0x5505 extension)
+    int m_UserBitrateKbps;
+    int m_CurrentBitrateKbps;
+    int m_LossBadStreak;
+    int m_LossGoodStreak;
+    qint64 m_LastBitrateSwitchMs;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
