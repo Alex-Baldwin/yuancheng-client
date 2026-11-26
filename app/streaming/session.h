@@ -278,6 +278,7 @@ private:
     int m_LossBadStreak;
     int m_LossGoodStreak;
     qint64 m_LastBitrateSwitchMs;
+    qint64 m_SessionStartMs;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;

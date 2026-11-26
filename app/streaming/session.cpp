@@ -220,10 +220,13 @@ void Session::clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodM
 void Session::handleLossRateSample(int lossPercent)
 {
     constexpr int kLossThresholdPercent = 5;
+    constexpr int kSevereLossPercent = 30;
     constexpr int kBadSamplesToDownshift = 2;   // ~6 s at a 3 s sample period
     constexpr int kGoodSamplesToUpshift = 20;   // ~60 s at a 3 s sample period
-    constexpr qint64 kMinSwitchIntervalMs = 10000;
-    constexpr double kDownshiftFactor = 0.7;
+    constexpr qint64 kUpshiftCooldownMs = 10000;
+    constexpr qint64 kStartupWindowMs = 60000;
+    constexpr double kStartupDownshiftFactor = 0.5;
+    constexpr double kSteadyDownshiftFactor = 0.7;
     constexpr double kUpshiftFactor = 1.3;
     constexpr int kAbsoluteMinBitrateKbps = 2000;
 
@@ -252,18 +255,27 @@ void Session::handleLossRateSample(int lossPercent)
     }
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (now - m_LastBitrateSwitchMs < kMinSwitchIntervalMs) {
-        return;
-    }
+    const bool inStartup = (now - m_SessionStartMs) < kStartupWindowMs;
 
-    if (m_LossBadStreak >= kBadSamplesToDownshift && m_CurrentBitrateKbps > minBitrateKbps) {
+    // Downshift with no cooldown: shedding bitrate fast is the whole point.
+    // A severe sample (>= 30%) acts immediately; otherwise two consecutive
+    // bad windows are required to avoid reacting to a single burst.
+    const bool severe = lossPercent >= kSevereLossPercent;
+    if ((severe || m_LossBadStreak >= kBadSamplesToDownshift) &&
+            m_CurrentBitrateKbps > minBitrateKbps) {
+        const double factor = inStartup ? kStartupDownshiftFactor : kSteadyDownshiftFactor;
         const int newBitrate = qMax(minBitrateKbps,
-                                    static_cast<int>(m_CurrentBitrateKbps * kDownshiftFactor));
+                                    static_cast<int>(m_CurrentBitrateKbps * factor));
         if (newBitrate < m_CurrentBitrateKbps) {
             applyBitrateChange(newBitrate);
+            return;
         }
     }
-    else if (m_LossGoodStreak >= kGoodSamplesToUpshift && m_CurrentBitrateKbps < m_UserBitrateKbps) {
+
+    // Upshift stays slow and rate-limited to avoid oscillation.
+    if (m_LossGoodStreak >= kGoodSamplesToUpshift &&
+            m_CurrentBitrateKbps < m_UserBitrateKbps &&
+            (now - m_LastBitrateSwitchMs) >= kUpshiftCooldownMs) {
         const int newBitrate = qMin(m_UserBitrateKbps,
                                     static_cast<int>(m_CurrentBitrateKbps * kUpshiftFactor));
         if (newBitrate > m_CurrentBitrateKbps) {
@@ -679,6 +691,7 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_LossBadStreak(0),
       m_LossGoodStreak(0),
       m_LastBitrateSwitchMs(0),
+      m_SessionStartMs(0),
       m_AsyncConnectionSuccess(false),
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
@@ -1810,6 +1823,7 @@ bool Session::startConnectionAsync()
     m_LossBadStreak = 0;
     m_LossGoodStreak = 0;
     m_LastBitrateSwitchMs = 0;
+    m_SessionStartMs = QDateTime::currentMSecsSinceEpoch();
 
     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                 &m_VideoCallbacks, &m_AudioCallbacks,
