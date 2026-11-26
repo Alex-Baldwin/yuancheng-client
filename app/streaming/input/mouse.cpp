@@ -49,9 +49,17 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
         return;
     }
     else if (m_AbsoluteMouseMode && !isMouseInVideoRegion(event->x, event->y) && event->state == SDL_PRESSED) {
-        // Ignore button presses outside the video region, but allow button releases
-        return;
+        // Log but do not drop: a wrong video-region calculation must not make
+        // the whole mouse unusable. The host clamps the position anyway.
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Mouse press outside video region: %d,%d (sending anyway)",
+                    event->x, event->y);
     }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Mouse button: button=%d state=%d x=%d y=%d capture=%d absolute=%d",
+                event->button, event->state, event->x, event->y,
+                isCaptureActive(), m_AbsoluteMouseMode);
 
     switch (event->button)
     {
@@ -157,12 +165,18 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
                 m_PendingMouseButtonsAllUpOnVideoRegionLeave = false;
             }
         }
-        if (mouseInVideoRegion || m_MouseWasInVideoRegion || m_PendingMouseButtonsAllUpOnVideoRegionLeave) {
-            LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
-        }
+        // Always send the position in absolute mode. Gating it on the
+        // video-region test means a single wrong calculation leaves the
+        // remote cursor frozen, which is far worse than an edge-clamped
+        // position.
+        LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
 
         // Adjust the cursor visibility if applicable
         if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Video region transition: in=%d x=%d y=%d dst=%d,%d %dx%d window=%dx%d stream=%dx%d",
+                        mouseInVideoRegion, x, y, dst.x, dst.y, dst.w, dst.h,
+                        windowWidth, windowHeight, m_StreamWidth, m_StreamHeight);
             SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
             if (!mouseInVideoRegion && buttonState != 0) {
                 // If we still have a button pressed on leave, wait for that to come up

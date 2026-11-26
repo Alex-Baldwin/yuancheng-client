@@ -352,6 +352,11 @@ bool SdlInputHandler::isSystemKeyCaptureActive()
 
 void SdlInputHandler::setCaptureActive(bool active)
 {
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "setCaptureActive(%d): absolute=%d fake=%d relative=%d cursorState=%d",
+                active, m_AbsoluteMouseMode, m_FakeMouseCaptureActive,
+                SDL_GetRelativeMouseMode(), m_MouseCursorCapturedVisibilityState);
+
     if (active) {
         // If we're in relative mode, try to activate SDL's relative mouse mode
         if (m_AbsoluteMouseMode || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
