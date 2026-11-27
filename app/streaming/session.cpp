@@ -222,12 +222,14 @@ void Session::handleLossRateSample(int lossPercent)
     constexpr int kLossThresholdPercent = 5;
     constexpr int kSevereLossPercent = 30;
     constexpr int kBadSamplesToDownshift = 2;   // ~6 s at a 3 s sample period
-    constexpr int kGoodSamplesToUpshift = 20;   // ~60 s at a 3 s sample period
+    constexpr int kGoodSamplesToUpshift = 10;   // ~30 s at a 3 s sample period
     constexpr qint64 kUpshiftCooldownMs = 10000;
     constexpr qint64 kStartupWindowMs = 60000;
     constexpr double kStartupDownshiftFactor = 0.5;
     constexpr double kSteadyDownshiftFactor = 0.7;
-    constexpr double kUpshiftFactor = 1.3;
+    constexpr double kRttDownshiftFactor = 0.8;
+    constexpr int kUpshiftStepPercent = 10;
+    constexpr int kUpshiftStepMinKbps = 500;
     constexpr int kAbsoluteMinBitrateKbps = 2000;
 
     const int minBitrateKbps = qMin(kAbsoluteMinBitrateKbps, m_UserBitrateKbps);
@@ -236,6 +238,22 @@ void Session::handleLossRateSample(int lossPercent)
         // Nothing to adapt: the user's bitrate is already at or below the floor.
         return;
     }
+
+    // RTT is an earlier congestion signal than packet loss: queuing delay rises
+    // before the queue actually overflows. Track the lowest RTT seen in this
+    // session, treat 1.25x of it as "above normal" and 2x as "congested".
+    uint32_t rttMs = 0;
+    uint32_t rttVarianceMs = 0;
+    const bool haveRtt = LiGetEstimatedRttInfo(&rttMs, &rttVarianceMs);
+    if (haveRtt && (m_BaselineRttMs == 0 || rttMs < m_BaselineRttMs)) {
+        m_BaselineRttMs = rttMs;
+    }
+
+    const bool rttAboveNormal = haveRtt && m_BaselineRttMs > 0 &&
+                                rttMs > m_BaselineRttMs * 5 / 4;
+    const bool rttCongested = haveRtt && m_BaselineRttMs > 0 &&
+                              rttMs > m_BaselineRttMs * 2;
+    m_RttBadStreak = rttCongested ? m_RttBadStreak + 1 : 0;
 
     if (lossPercent > kLossThresholdPercent) {
         m_LossGoodStreak = 0;
@@ -258,12 +276,16 @@ void Session::handleLossRateSample(int lossPercent)
     const bool inStartup = (now - m_SessionStartMs) < kStartupWindowMs;
 
     // Downshift with no cooldown: shedding bitrate fast is the whole point.
-    // A severe sample (>= 30%) acts immediately; otherwise two consecutive
-    // bad windows are required to avoid reacting to a single burst.
+    // A severe loss sample (>= 30%) acts immediately; otherwise two consecutive
+    // bad windows are required. RTT congestion uses a gentler factor because it
+    // may just be a transient queue build-up rather than actual loss.
     const bool severe = lossPercent >= kSevereLossPercent;
-    if ((severe || m_LossBadStreak >= kBadSamplesToDownshift) &&
-            m_CurrentBitrateKbps > minBitrateKbps) {
-        const double factor = inStartup ? kStartupDownshiftFactor : kSteadyDownshiftFactor;
+    const bool lossDownshift = severe || m_LossBadStreak >= kBadSamplesToDownshift;
+    const bool rttDownshift = !lossDownshift && m_RttBadStreak >= kBadSamplesToDownshift;
+
+    if ((lossDownshift || rttDownshift) && m_CurrentBitrateKbps > minBitrateKbps) {
+        const double factor = lossDownshift ? (inStartup ? kStartupDownshiftFactor : kSteadyDownshiftFactor)
+                                            : kRttDownshiftFactor;
         const int newBitrate = qMax(minBitrateKbps,
                                     static_cast<int>(m_CurrentBitrateKbps * factor));
         if (newBitrate < m_CurrentBitrateKbps) {
@@ -272,12 +294,16 @@ void Session::handleLossRateSample(int lossPercent)
         }
     }
 
-    // Upshift stays slow and rate-limited to avoid oscillation.
+    // Upshift is additive (+10%, at least 500 kbps) instead of multiplicative.
+    // A 30% jump almost always overshoots the link and immediately triggers a
+    // downshift, which is what produces the 5M <-> 2.5M sawtooth.
     if (m_LossGoodStreak >= kGoodSamplesToUpshift &&
+            !rttAboveNormal &&
             m_CurrentBitrateKbps < m_UserBitrateKbps &&
             (now - m_LastBitrateSwitchMs) >= kUpshiftCooldownMs) {
-        const int newBitrate = qMin(m_UserBitrateKbps,
-                                    static_cast<int>(m_CurrentBitrateKbps * kUpshiftFactor));
+        const int step = qMax(kUpshiftStepMinKbps,
+                              m_CurrentBitrateKbps * kUpshiftStepPercent / 100);
+        const int newBitrate = qMin(m_UserBitrateKbps, m_CurrentBitrateKbps + step);
         if (newBitrate > m_CurrentBitrateKbps) {
             applyBitrateChange(newBitrate);
         }
@@ -299,6 +325,7 @@ void Session::applyBitrateChange(int newBitrateKbps)
     m_LastBitrateSwitchMs = QDateTime::currentMSecsSinceEpoch();
     m_LossBadStreak = 0;
     m_LossGoodStreak = 0;
+    m_RttBadStreak = 0;
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "Runtime bitrate changed: %d -> %d kbps (user setting: %d kbps)",
@@ -1822,6 +1849,8 @@ bool Session::startConnectionAsync()
     m_CurrentBitrateKbps = m_UserBitrateKbps;
     m_LossBadStreak = 0;
     m_LossGoodStreak = 0;
+    m_BaselineRttMs = 0;
+    m_RttBadStreak = 0;
     m_LastBitrateSwitchMs = 0;
     m_SessionStartMs = QDateTime::currentMSecsSinceEpoch();
 

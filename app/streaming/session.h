@@ -277,6 +277,8 @@ private:
     int m_CurrentBitrateKbps;
     int m_LossBadStreak;
     int m_LossGoodStreak;
+    uint32_t m_BaselineRttMs;
+    int m_RttBadStreak;
     qint64 m_LastBitrateSwitchMs;
     qint64 m_SessionStartMs;
 
