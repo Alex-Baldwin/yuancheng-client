@@ -144,10 +144,10 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
         return;
     }
 
-    // Every button press must move the host cursor to the click point first.
-    // Without this the click lands wherever the cursor happened to be, which
-    // looks like "clicks don't work" on a letterboxed stream.
-    if (event->state == SDL_PRESSED) {
+    // Only non-left buttons need an explicit position fix here. Sending one for
+    // the left button flips Sunshine into its delayed-left-release path, which
+    // gets stuck after a right click and swallows every later left click.
+    if (event->state == SDL_PRESSED && event->button != SDL_BUTTON_LEFT) {
         sendAbsoluteMousePosition(m_Window, m_StreamWidth, m_StreamHeight,
                                   event->x, event->y);
     }
