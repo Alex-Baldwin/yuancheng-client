@@ -1,8 +1,50 @@
 #include "input.h"
 
+#include <algorithm>
+
 #include <Limelight.h>
 #include "SDL_compat.h"
 #include "streaming/streamutils.h"
+
+// Sends a mouse position as a normalized touch event. Touch coordinates are
+// resolution-independent on the host side, so this avoids the pixel-based
+// absolute-mouse mapping that breaks when the host desktop aspect ratio does
+// not match the stream. Returns false if the host does not support touch.
+static bool sendMouseAsTouch(SDL_Window* window, int streamWidth, int streamHeight,
+                             uint8_t eventType, int mouseX, int mouseY)
+{
+    if (!(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+        return false;
+    }
+
+    int windowWidth, windowHeight;
+    SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+
+    SDL_Rect src, dst;
+    src.x = src.y = 0;
+    src.w = streamWidth;
+    src.h = streamHeight;
+    dst.x = dst.y = 0;
+    dst.w = windowWidth;
+    dst.h = windowHeight;
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+    if (dst.w <= 0 || dst.h <= 0) {
+        return false;
+    }
+
+    const int x = std::max(0, std::min(mouseX - dst.x, dst.w));
+    const int y = std::max(0, std::min(mouseY - dst.y, dst.h));
+
+    LiSendTouchEvent(eventType, 0,
+                     static_cast<float>(x) / dst.w,
+                     static_cast<float>(y) / dst.h,
+                     eventType == LI_TOUCH_EVENT_UP ? 0.0f : 1.0f,
+                     eventType == LI_TOUCH_EVENT_UP ? 0.0f : 1.0f,
+                     eventType == LI_TOUCH_EVENT_UP ? 0.0f : 1.0f,
+                     0);
+    return true;
+}
 
 void SdlInputHandler::notifyMouseLeave()
 {
@@ -60,6 +102,16 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
                 "Mouse button: button=%d state=%d x=%d y=%d capture=%d absolute=%d",
                 event->button, event->state, event->x, event->y,
                 isCaptureActive(), m_AbsoluteMouseMode);
+
+    // In mouse-touch mode the left button is delivered as a touch event at the
+    // exact cursor position. Touch coordinates are normalized, so they survive
+    // host/stream resolution mismatches that break absolute mouse mapping.
+    if (m_MouseTouchMode && event->button == SDL_BUTTON_LEFT &&
+            sendMouseAsTouch(m_Window, m_StreamWidth, m_StreamHeight,
+                             event->state == SDL_PRESSED ? LI_TOUCH_EVENT_DOWN : LI_TOUCH_EVENT_UP,
+                             event->x, event->y)) {
+        return;
+    }
 
     switch (event->button)
     {
@@ -165,11 +217,20 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
                 m_PendingMouseButtonsAllUpOnVideoRegionLeave = false;
             }
         }
-        // Always send the position in absolute mode. Gating it on the
-        // video-region test means a single wrong calculation leaves the
-        // remote cursor frozen, which is far worse than an edge-clamped
-        // position.
-        LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
+        if (m_MouseTouchMode && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+            // Dragging with the left button becomes a touch move at the same
+            // point. Hovering sends nothing, so the host cursor stays put and
+            // only the local cursor is visible.
+            if ((buttonState & SDL_BUTTON_LMASK) != 0) {
+                LiSendTouchEvent(LI_TOUCH_EVENT_MOVE, 0,
+                                 static_cast<float>(x) / dst.w,
+                                 static_cast<float>(y) / dst.h,
+                                 1.0f, 1.0f, 1.0f, 0);
+            }
+        }
+        else {
+            LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
+        }
 
         // Adjust the cursor visibility if applicable
         if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
