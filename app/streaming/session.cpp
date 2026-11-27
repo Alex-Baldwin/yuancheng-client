@@ -221,8 +221,8 @@ void Session::handleLossRateSample(int lossPercent)
 {
     constexpr int kLossThresholdPercent = 5;
     constexpr int kSevereLossPercent = 30;
-    constexpr int kBadSamplesToDownshift = 2;   // ~6 s at a 3 s sample period
-    constexpr int kGoodSamplesToUpshift = 10;   // ~30 s at a 3 s sample period
+    constexpr int kBadSamplesToDownshift = 3;   // ~3 s at a 1 s sample period
+    constexpr int kGoodSamplesToUpshift = 30;   // ~30 s at a 1 s sample period
     constexpr qint64 kUpshiftCooldownMs = 10000;
     constexpr qint64 kStartupWindowMs = 60000;
     constexpr double kStartupDownshiftFactor = 0.5;
@@ -260,7 +260,7 @@ void Session::handleLossRateSample(int lossPercent)
         m_LossBadStreak++;
     }
     else if (lossPercent == 0) {
-        // The sampling window is 3 s, so 0% is the only observable value below
+        // The sampling window is 1 s, so 0% is the only observable value below
         // 1%. Treat a lossless window as satisfying the "<1%" condition.
         m_LossBadStreak = 0;
         m_LossGoodStreak++;
@@ -276,12 +276,24 @@ void Session::handleLossRateSample(int lossPercent)
     const bool inStartup = (now - m_SessionStartMs) < kStartupWindowMs;
 
     // Downshift with no cooldown: shedding bitrate fast is the whole point.
-    // A severe loss sample (>= 30%) acts immediately; otherwise two consecutive
-    // bad windows are required. RTT congestion uses a gentler factor because it
-    // may just be a transient queue build-up rather than actual loss.
+    // A severe loss sample (>= 30%) acts immediately; otherwise three
+    // consecutive bad windows (1 s each) are required. RTT congestion uses a
+    // gentler factor because it may just be a transient queue build-up.
     const bool severe = lossPercent >= kSevereLossPercent;
     const bool lossDownshift = severe || m_LossBadStreak >= kBadSamplesToDownshift;
     const bool rttDownshift = !lossDownshift && m_RttBadStreak >= kBadSamplesToDownshift;
+
+    // If the link cannot sustain the last ramp step, go back to the rate that
+    // was working instead of stepping down from the newly raised value. Without
+    // this a failed fast ramp turns into a long sawtooth.
+    if (lossDownshift && m_RampFromKbps > 0 &&
+            m_RampFromKbps < m_CurrentBitrateKbps &&
+            (now - m_LastBitrateSwitchMs) < 5000) {
+        const int fallback = qMax(minBitrateKbps, m_RampFromKbps);
+        m_RampFromKbps = 0;
+        applyBitrateChange(fallback);
+        return;
+    }
 
     if ((lossDownshift || rttDownshift) && m_CurrentBitrateKbps > minBitrateKbps) {
         const double factor = lossDownshift ? (inStartup ? kStartupDownshiftFactor : kSteadyDownshiftFactor)
@@ -289,22 +301,25 @@ void Session::handleLossRateSample(int lossPercent)
         const int newBitrate = qMax(minBitrateKbps,
                                     static_cast<int>(m_CurrentBitrateKbps * factor));
         if (newBitrate < m_CurrentBitrateKbps) {
+            m_RampFromKbps = 0;
             applyBitrateChange(newBitrate);
             return;
         }
     }
 
-    // Upshift is additive (+10%, at least 500 kbps) instead of multiplicative.
-    // A 30% jump almost always overshoots the link and immediately triggers a
-    // downshift, which is what produces the 5M <-> 2.5M sawtooth.
+    // Upshift: ramp fast (x1.5) while far below the user setting, then switch
+    // to fine steps. The old +10% climb needed minutes to recover from a dip.
     if (m_LossGoodStreak >= kGoodSamplesToUpshift &&
             !rttAboveNormal &&
             m_CurrentBitrateKbps < m_UserBitrateKbps &&
             (now - m_LastBitrateSwitchMs) >= kUpshiftCooldownMs) {
-        const int step = qMax(kUpshiftStepMinKbps,
-                              m_CurrentBitrateKbps * kUpshiftStepPercent / 100);
+        const bool farFromTarget = m_CurrentBitrateKbps < m_UserBitrateKbps * 4 / 5;
+        const int step = farFromTarget ? m_CurrentBitrateKbps / 2
+                                       : qMax(kUpshiftStepMinKbps,
+                                              m_CurrentBitrateKbps * kUpshiftStepPercent / 100);
         const int newBitrate = qMin(m_UserBitrateKbps, m_CurrentBitrateKbps + step);
         if (newBitrate > m_CurrentBitrateKbps) {
+            m_RampFromKbps = m_CurrentBitrateKbps;
             applyBitrateChange(newBitrate);
         }
     }
@@ -1851,6 +1866,7 @@ bool Session::startConnectionAsync()
     m_LossGoodStreak = 0;
     m_BaselineRttMs = 0;
     m_RttBadStreak = 0;
+    m_RampFromKbps = 0;
     m_LastBitrateSwitchMs = 0;
     m_SessionStartMs = QDateTime::currentMSecsSinceEpoch();
 

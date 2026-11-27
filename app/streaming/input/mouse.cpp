@@ -46,6 +46,37 @@ static bool sendMouseAsTouch(SDL_Window* window, int streamWidth, int streamHeig
     return true;
 }
 
+// Moves the host cursor to a click point expressed in stream coordinates. The
+// value is resolution independent because the host maps it through the touch
+// port that was negotiated for the stream, not through the desktop resolution.
+static void sendAbsoluteMousePosition(SDL_Window* window, int streamWidth, int streamHeight,
+                                      int mouseX, int mouseY)
+{
+    int windowWidth, windowHeight;
+    SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+
+    SDL_Rect src, dst;
+    src.x = src.y = 0;
+    src.w = streamWidth;
+    src.h = streamHeight;
+    dst.x = dst.y = 0;
+    dst.w = windowWidth;
+    dst.h = windowHeight;
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+    if (dst.w <= 0 || dst.h <= 0) {
+        return;
+    }
+
+    const int x = std::max(0, std::min(mouseX - dst.x, dst.w));
+    const int y = std::max(0, std::min(mouseY - dst.y, dst.h));
+
+    LiSendMousePositionEvent(static_cast<short>(x * streamWidth / dst.w),
+                             static_cast<short>(y * streamHeight / dst.h),
+                             static_cast<short>(streamWidth),
+                             static_cast<short>(streamHeight));
+}
+
 void SdlInputHandler::notifyMouseLeave()
 {
     if (m_NeedsManualCaptureOnLeave) {
@@ -111,6 +142,14 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
                              event->state == SDL_PRESSED ? LI_TOUCH_EVENT_DOWN : LI_TOUCH_EVENT_UP,
                              event->x, event->y)) {
         return;
+    }
+
+    // Right, middle and X buttons still use the mouse path, which lands at
+    // wherever the host cursor happens to be. Move it to the click point first.
+    if (m_MouseTouchMode && event->state == SDL_PRESSED &&
+            event->button != SDL_BUTTON_LEFT) {
+        sendAbsoluteMousePosition(m_Window, m_StreamWidth, m_StreamHeight,
+                                  event->x, event->y);
     }
 
     switch (event->button)

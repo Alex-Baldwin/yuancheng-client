@@ -125,7 +125,10 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define CONN_IMMEDIATE_POOR_LOSS_RATE 30
 #define CONN_CONSECUTIVE_POOR_LOSS_RATE 15
 #define CONN_OKAY_LOSS_RATE 5
-#define CONN_STATUS_SAMPLE_PERIOD 3000
+// Sampling window for frame-loss statistics. 1 s gives the adaptive bitrate
+// logic a fast signal; 30 fps yields 30 frames per window, so a single lost
+// frame is 3.3% and thresholds must allow for that quantisation.
+#define CONN_STATUS_SAMPLE_PERIOD 1000
 
 #define IDX_START_A 0
 #define IDX_REQUEST_IDR_FRAME 0

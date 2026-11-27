@@ -279,6 +279,7 @@ private:
     int m_LossGoodStreak;
     uint32_t m_BaselineRttMs;
     int m_RttBadStreak;
+    int m_RampFromKbps;
     qint64 m_LastBitrateSwitchMs;
     qint64 m_SessionStartMs;
 
