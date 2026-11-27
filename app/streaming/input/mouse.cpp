@@ -146,8 +146,7 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 
     // Right, middle and X buttons still use the mouse path, which lands at
     // wherever the host cursor happens to be. Move it to the click point first.
-    if (m_MouseTouchMode && event->state == SDL_PRESSED &&
-            event->button != SDL_BUTTON_LEFT) {
+    if (event->state == SDL_PRESSED && event->button != SDL_BUTTON_LEFT) {
         sendAbsoluteMousePosition(m_Window, m_StreamWidth, m_StreamHeight,
                                   event->x, event->y);
     }

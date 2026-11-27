@@ -283,6 +283,16 @@ void Session::handleLossRateSample(int lossPercent)
     const bool lossDownshift = severe || m_LossBadStreak >= kBadSamplesToDownshift;
     const bool rttDownshift = !lossDownshift && m_RttBadStreak >= kBadSamplesToDownshift;
 
+    // A link that cannot carry the initial rate at all produces a severe sample
+    // immediately. Halving from, say, 98 Mbps down to 2 Mbps takes six windows;
+    // jump to the floor once and let the ramp find the real ceiling instead.
+    if (severe && inStartup && !m_StartupFloorApplied && m_CurrentBitrateKbps > minBitrateKbps) {
+        m_StartupFloorApplied = true;
+        m_RampFromKbps = 0;
+        applyBitrateChange(minBitrateKbps);
+        return;
+    }
+
     // If the link cannot sustain the last ramp step, go back to the rate that
     // was working instead of stepping down from the newly raised value. Without
     // this a failed fast ramp turns into a long sawtooth.
@@ -1867,6 +1877,7 @@ bool Session::startConnectionAsync()
     m_BaselineRttMs = 0;
     m_RttBadStreak = 0;
     m_RampFromKbps = 0;
+    m_StartupFloorApplied = false;
     m_LastBitrateSwitchMs = 0;
     m_SessionStartMs = QDateTime::currentMSecsSinceEpoch();
 

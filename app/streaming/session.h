@@ -280,6 +280,7 @@ private:
     uint32_t m_BaselineRttMs;
     int m_RttBadStreak;
     int m_RampFromKbps;
+    bool m_StartupFloorApplied;
     qint64 m_LastBitrateSwitchMs;
     qint64 m_SessionStartMs;
 
