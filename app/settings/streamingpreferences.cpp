@@ -15,6 +15,8 @@
 #define SER_HEIGHT "height"
 #define SER_FPS "fps"
 #define SER_BITRATE "bitrate"
+#define SER_ADAPTIVE_MIN_BITRATE "adaptiveminbitrate"
+#define SER_ADAPTIVE_UPSHIFT_STEP "adaptiveupshiftstep"
 #define SER_UNLOCK_BITRATE "unlockbitrate"
 #define SER_AUTOADJUSTBITRATE "autoadjustbitrate"
 #define SER_FULLSCREEN "fullscreen"
@@ -127,6 +129,11 @@ void StreamingPreferences::reload()
     fps = settings.value(SER_FPS, 60).toInt();
     enableYUV444 = settings.value(SER_YUV444, false).toBool();
     bitrateKbps = settings.value(SER_BITRATE, getDefaultBitrate(width, height, fps, enableYUV444)).toInt();
+    // Floor and upshift step for the runtime bitrate controller. Defaults match
+    // the remote-desktop behaviour: fall to a few hundred kbps when the link is
+    // saturated, climb back in small increments when it recovers.
+    adaptiveMinBitrateKbps = settings.value(SER_ADAPTIVE_MIN_BITRATE, 200).toInt();
+    adaptiveUpshiftStepKbps = settings.value(SER_ADAPTIVE_UPSHIFT_STEP, 100).toInt();
     unlockBitrate = settings.value(SER_UNLOCK_BITRATE, false).toBool();
     autoAdjustBitrate = settings.value(SER_AUTOADJUSTBITRATE, true).toBool();
     enableVsync = settings.value(SER_VSYNC, true).toBool();
@@ -327,6 +334,8 @@ void StreamingPreferences::save()
     settings.setValue(SER_HEIGHT, height);
     settings.setValue(SER_FPS, fps);
     settings.setValue(SER_BITRATE, bitrateKbps);
+    settings.setValue(SER_ADAPTIVE_MIN_BITRATE, adaptiveMinBitrateKbps);
+    settings.setValue(SER_ADAPTIVE_UPSHIFT_STEP, adaptiveUpshiftStepKbps);
     settings.setValue(SER_UNLOCK_BITRATE, unlockBitrate);
     settings.setValue(SER_AUTOADJUSTBITRATE, autoAdjustBitrate);
     settings.setValue(SER_VSYNC, enableVsync);

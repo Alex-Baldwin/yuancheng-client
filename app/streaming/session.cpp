@@ -219,6 +219,25 @@ void Session::clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodM
 
 void Session::handleLossRateSample(int lossPercent)
 {
+    m_LastLossPercent = lossPercent;
+
+    // Feed the debug overlay once per sample period. These are exactly the
+    // values the adaptive controller acts on, so what the user sees matches
+    // what drives the bitrate decisions.
+    if (m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug)) {
+        uint32_t rttMs = 0;
+        uint32_t rttVarianceMs = 0;
+        LiGetEstimatedRttInfo(&rttMs, &rttVarianceMs);
+
+        const QString line = QStringLiteral("Bitrate: %1 kbps\nLoss: %2%\nRTT: %3 ms (baseline %4 ms)")
+                                 .arg(m_CurrentBitrateKbps)
+                                 .arg(lossPercent)
+                                 .arg(rttMs)
+                                 .arg(m_BaselineRttMs);
+        const QByteArray utf8 = line.toUtf8();
+        m_OverlayManager.updateOverlayText(Overlay::OverlayDebug, utf8.constData());
+    }
+
     constexpr int kLossThresholdPercent = 5;
     constexpr int kSevereLossPercent = 30;
     constexpr int kBadSamplesToDownshift = 3;   // ~3 s at a 1 s sample period
@@ -229,14 +248,12 @@ void Session::handleLossRateSample(int lossPercent)
     constexpr double kSteadyDownshiftFactor = 0.7;
     constexpr double kRttDownshiftFactor = 0.8;
     constexpr int kUpshiftStepPercent = 10;
-    constexpr int kUpshiftStepMinKbps = 100;
-    // Remote-desktop class encoders keep a usable picture at a couple hundred
-    // kbps on a static screen. A 2000 kbps floor made the client sit there
-    // while the link was already saturated, so allow the rate to fall much
-    // further and let the ramp climb back when the link recovers.
-    constexpr int kAbsoluteMinBitrateKbps = 200;
+    // Floor and upshift step are user-tunable so the same build can behave like
+    // a remote-desktop client (low floor) or a game stream (high floor).
+    const int upsShiftStepMinKbps = qMax(50, m_Preferences->adaptiveUpshiftStepKbps);
+    const int absoluteMinBitrateKbps = qMax(50, m_Preferences->adaptiveMinBitrateKbps);
 
-    const int minBitrateKbps = qMin(kAbsoluteMinBitrateKbps, m_UserBitrateKbps);
+    const int minBitrateKbps = qMin(absoluteMinBitrateKbps, m_UserBitrateKbps);
 
     if (m_UserBitrateKbps <= minBitrateKbps) {
         // Nothing to adapt: the user's bitrate is already at or below the floor.
@@ -329,7 +346,7 @@ void Session::handleLossRateSample(int lossPercent)
             (now - m_LastBitrateSwitchMs) >= kUpshiftCooldownMs) {
         const bool farFromTarget = m_CurrentBitrateKbps < m_UserBitrateKbps * 4 / 5;
         const int step = farFromTarget ? m_CurrentBitrateKbps / 2
-                                       : qMax(kUpshiftStepMinKbps,
+                                       : qMax(upsShiftStepMinKbps,
                                               m_CurrentBitrateKbps * kUpshiftStepPercent / 100);
         const int newBitrate = qMin(m_UserBitrateKbps, m_CurrentBitrateKbps + step);
         if (newBitrate > m_CurrentBitrateKbps) {
@@ -1882,6 +1899,8 @@ bool Session::startConnectionAsync()
     m_RttBadStreak = 0;
     m_RampFromKbps = 0;
     m_StartupFloorApplied = false;
+    m_LastLossPercent = -1;
+    m_LastSamplePeriodMs = 0;
     m_LastBitrateSwitchMs = 0;
     m_SessionStartMs = QDateTime::currentMSecsSinceEpoch();
 

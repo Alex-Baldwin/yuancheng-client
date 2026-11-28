@@ -728,6 +728,36 @@ Flickable {
 
                 Label {
                     width: parent.width
+                    text: qsTr("Adaptive bitrate floor (kbps)")
+                }
+
+                SpinBox {
+                    id: adaptiveFloorSpin
+                    editable: true
+                    from: 100
+                    to: 2000
+                    stepSize: 100
+                    value: StreamingPreferences.adaptiveMinBitrateKbps
+                    onValueChanged: StreamingPreferences.adaptiveMinBitrateKbps = value
+                }
+
+                Label {
+                    width: parent.width
+                    text: qsTr("Adaptive upshift step (kbps)")
+                }
+
+                SpinBox {
+                    id: adaptiveStepSpin
+                    editable: true
+                    from: 50
+                    to: 2000
+                    stepSize: 50
+                    value: StreamingPreferences.adaptiveUpshiftStepKbps
+                    onValueChanged: StreamingPreferences.adaptiveUpshiftStepKbps = value
+                }
+
+                Label {
+                    width: parent.width
                     id: windowModeTitle
                     text: qsTr("Display mode")
                     font.pointSize: 12

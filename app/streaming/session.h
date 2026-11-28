@@ -283,6 +283,8 @@ private:
     bool m_StartupFloorApplied;
     qint64 m_LastBitrateSwitchMs;
     qint64 m_SessionStartMs;
+    int m_LastLossPercent;
+    int m_LastSamplePeriodMs;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
