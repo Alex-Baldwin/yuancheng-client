@@ -229,8 +229,12 @@ void Session::handleLossRateSample(int lossPercent)
     constexpr double kSteadyDownshiftFactor = 0.7;
     constexpr double kRttDownshiftFactor = 0.8;
     constexpr int kUpshiftStepPercent = 10;
-    constexpr int kUpshiftStepMinKbps = 500;
-    constexpr int kAbsoluteMinBitrateKbps = 2000;
+    constexpr int kUpshiftStepMinKbps = 100;
+    // Remote-desktop class encoders keep a usable picture at a couple hundred
+    // kbps on a static screen. A 2000 kbps floor made the client sit there
+    // while the link was already saturated, so allow the rate to fall much
+    // further and let the ramp climb back when the link recovers.
+    constexpr int kAbsoluteMinBitrateKbps = 200;
 
     const int minBitrateKbps = qMin(kAbsoluteMinBitrateKbps, m_UserBitrateKbps);
 
