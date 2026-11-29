@@ -229,11 +229,10 @@ void Session::handleLossRateSample(int lossPercent)
         uint32_t rttVarianceMs = 0;
         LiGetEstimatedRttInfo(&rttMs, &rttVarianceMs);
 
-        const QString line = QStringLiteral("Bitrate: %1 kbps\nLoss: %2%\nRTT: %3 ms (baseline %4 ms)")
+        const QString line = QStringLiteral("%1k  %2%  %3ms")
                                  .arg(m_CurrentBitrateKbps)
                                  .arg(lossPercent)
-                                 .arg(rttMs)
-                                 .arg(m_BaselineRttMs);
+                                 .arg(rttMs);
         const QByteArray utf8 = line.toUtf8();
         m_OverlayManager.updateOverlayText(Overlay::OverlayDebug, utf8.constData());
     }
