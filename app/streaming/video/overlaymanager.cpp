@@ -9,9 +9,9 @@ OverlayManager::OverlayManager() :
 {
     memset(m_Overlays, 0, sizeof(m_Overlays));
 
-    // Dim and translucent: the stats panel should be readable when looked at,
-    // but must not compete with the remote content underneath it.
-    m_Overlays[OverlayType::OverlayDebug].color = {0x60, 0x60, 0x20, 0x80};
+    // Bright text at reduced opacity: readable against both light and dark
+    // content without the opaque block a dim colour would produce.
+    m_Overlays[OverlayType::OverlayDebug].color = {0xFF, 0xFF, 0xB0, 0x99};
     m_Overlays[OverlayType::OverlayDebug].fontSize = 13;
 
     m_Overlays[OverlayType::OverlayStatusUpdate].color = {0xCC, 0x00, 0x00, 0xFF};
@@ -151,11 +151,13 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
         (void**)&m_Overlays[type].surface,
         m_Overlays[type].enabled ?
             // The _Wrapped variant is required for line breaks to work
+            // No outline: the drop shadow made the small panel read as a dark
+            // blob over bright content. A translucent fill alone is legible.
             RenderTextOutlinedWrapped(m_Overlays[type].font,
                                       m_Overlays[type].text,
                                       m_Overlays[type].color,
-                                      {0, 0, 0, 255},
-                                      4,
+                                      {0, 0, 0, 0},
+                                      0,
                                       1024)
             : nullptr);
 
