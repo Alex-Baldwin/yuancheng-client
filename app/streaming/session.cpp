@@ -300,10 +300,14 @@ void Session::handleLossRateSample(int lossPercent)
 
     // A 5 ms floor keeps millisecond-scale jitter on a LAN from being read as
     // queueing delay: a 1 ms baseline would otherwise treat 2 ms as congestion.
-    const bool rttAboveNormal = haveRtt && m_BaselineRttMs > 0 &&
-                                rttMs > m_BaselineRttMs * 5 / 4 + 5;
-    const bool rttCongested = haveRtt && m_BaselineRttMs > 0 &&
-                              rttMs > m_BaselineRttMs * 2;
+    // Absolute thresholds, not a ratio against the baseline. On a LAN the
+    // baseline sits at 1 ms, so a ratio test called 2 ms congestion and the
+    // bitrate could never climb. Interactive use stays fine up to 200 ms.
+    constexpr uint32_t kRttAbnormalMs = 150;
+    constexpr uint32_t kRttCongestedMs = 200;
+
+    const bool rttAboveNormal = haveRtt && rttMs > kRttAbnormalMs;
+    const bool rttCongested = haveRtt && rttMs > kRttCongestedMs;
     m_RttBadStreak = rttCongested ? m_RttBadStreak + 1 : 0;
 
     if (lossPercent > kLossThresholdPercent) {
