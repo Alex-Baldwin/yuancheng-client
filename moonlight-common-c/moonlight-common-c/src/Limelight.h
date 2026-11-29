@@ -489,6 +489,12 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 // block or perform GUI operations from within it.
 typedef void(*ConnListenerConnectionLossRateUpdate)(int lossPercent, uint32_t samplePeriodMs);
 
+// Sunshine extension: cursor shape updates. rgba is width * height * 4 bytes in
+// non-premultiplied RGBA8888 order and is only valid for the duration of the call.
+typedef void(*ConnListenerSetMouseCursor)(uint16_t width, uint16_t height,
+                                          uint16_t hotspotX, uint16_t hotspotY,
+                                          const uint8_t *rgba);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -504,6 +510,11 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
     ConnListenerConnectionLossRateUpdate connectionLossRateUpdate;
+
+    // Sunshine extension: the host sends its current cursor shape so the client
+    // can render a native pointer instead of drawing the host cursor into the
+    // video. rgba is width * height * 4 bytes, non-premultiplied RGBA8888.
+    ConnListenerSetMouseCursor setMouseCursor;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap

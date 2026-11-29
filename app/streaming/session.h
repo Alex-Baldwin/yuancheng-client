@@ -230,6 +230,8 @@ private:
 
     static
     void clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodMs);
+    void clSetMouseCursor(uint16_t width, uint16_t height, uint16_t hotspotX,
+                          uint16_t hotspotY, const uint8_t *rgba);
 
     void handleLossRateSample(int lossPercent);
 

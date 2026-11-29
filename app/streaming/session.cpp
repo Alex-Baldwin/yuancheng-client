@@ -62,7 +62,8 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
     Session::clSetAdaptiveTriggers,
-    Session::clConnectionLossRateUpdate
+    Session::clConnectionLossRateUpdate,
+    Session::clSetMouseCursor
 };
 
 Session* Session::s_ActiveSession;
@@ -217,11 +218,55 @@ void Session::clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodM
     }, Qt::QueuedConnection);
 }
 
+// Cursor shape cache lives outside the session: shapes change rarely and the
+// callback runs on the video receive thread.
+static std::uint32_t s_LastCursorHash = 0;
+static SDL_Cursor* s_LastCursor = nullptr;
+
+void Session::clSetMouseCursor(uint16_t width, uint16_t height, uint16_t hotspotX,
+                               uint16_t hotspotY, const uint8_t *rgba)
+{
+    // FNV-1a over the bitmap; a few shapes repeat constantly, so hashing keeps
+    // us from rebuilding cursors on every identical update.
+    std::uint32_t hash = 2166136261u;
+    const std::size_t size = (std::size_t) width * height * 4;
+    for (std::size_t i = 0; i < size; i++) {
+        hash = (hash ^ rgba[i]) * 16777619u;
+    }
+    if (hash == s_LastCursorHash) {
+        return;
+    }
+    s_LastCursorHash = hash;
+
+    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(
+        const_cast<std::uint8_t*>(rgba), width, height, 32, width * 4,
+        SDL_PIXELFORMAT_RGBA32);
+    if (surface == nullptr) {
+        return;
+    }
+
+    SDL_Cursor* cursor = SDL_CreateColorCursor(surface, hotspotX, hotspotY);
+    SDL_FreeSurface(surface);
+    if (cursor == nullptr) {
+        return;
+    }
+
+    SDL_SetCursor(cursor);
+    if (s_LastCursor != nullptr) {
+        SDL_FreeCursor(s_LastCursor);
+    }
+    s_LastCursor = cursor;
+}
+
 void Session::handleLossRateSample(int lossPercent)
 {
     m_LastLossPercent = lossPercent;
 
-    constexpr int kLossThresholdPercent = 5;
+    // Loss on a shared or wireless link routinely sits at a few percent without
+    // harming interactive use. Treating 5% as congestion kept the controller in
+    // a permanent downshift on a healthy 7% link, pinning the bitrate at the
+    // floor. Raise the bar and let small residual loss still count as healthy.
+    constexpr int kLossThresholdPercent = 10;
     constexpr int kSevereLossPercent = 30;
     constexpr int kBadSamplesToDownshift = 3;   // ~3 s at a 1 s sample period
     constexpr int kGoodSamplesToUpshift = 30;   // ~30 s at a 1 s sample period
@@ -253,8 +298,10 @@ void Session::handleLossRateSample(int lossPercent)
         m_BaselineRttMs = rttMs;
     }
 
+    // A 5 ms floor keeps millisecond-scale jitter on a LAN from being read as
+    // queueing delay: a 1 ms baseline would otherwise treat 2 ms as congestion.
     const bool rttAboveNormal = haveRtt && m_BaselineRttMs > 0 &&
-                                rttMs > m_BaselineRttMs * 5 / 4;
+                                rttMs > m_BaselineRttMs * 5 / 4 + 5;
     const bool rttCongested = haveRtt && m_BaselineRttMs > 0 &&
                               rttMs > m_BaselineRttMs * 2;
     m_RttBadStreak = rttCongested ? m_RttBadStreak + 1 : 0;
@@ -263,9 +310,10 @@ void Session::handleLossRateSample(int lossPercent)
         m_LossGoodStreak = 0;
         m_LossBadStreak++;
     }
-    else if (lossPercent == 0) {
-        // The sampling window is 1 s, so 0% is the only observable value below
-        // 1%. Treat a lossless window as satisfying the "<1%" condition.
+    else if (lossPercent <= 2) {
+        // The sampling window is 1 s. Anything up to 2% is indistinguishable
+        // from measurement noise on a healthy link, so let it count towards
+        // upshifting instead of requiring a perfectly clean window.
         m_LossBadStreak = 0;
         m_LossGoodStreak++;
     }

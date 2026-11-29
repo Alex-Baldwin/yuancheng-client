@@ -144,6 +144,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_SET_RGB_LED 11
 #define IDX_DS_ADAPTIVE_TRIGGERS 12
 #define IDX_SET_BITRATE 13
+#define IDX_MOUSE_CURSOR 14
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -219,6 +220,7 @@ static const short packetTypesGen7Enc[] = {
     0x5502, // Set RGB LED (Sunshine protocol extension)
     0x5503, // Set Adaptive Triggers (Sunshine protocol extension)
     0x5505, // Set bitrate (Sunshine protocol extension)
+    0x5507, // Mouse cursor shape (Sunshine protocol extension)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -1308,6 +1310,28 @@ static void controlReceiveThreadFunc(void* context) {
             // Process client callbacks in a separate thread
             if (needsAsyncCallback(ctlHdr->type)) {
                 queueAsyncCallback(ctlHdr, packetLength);
+            }
+            else if (ctlHdr->type == packetTypes[IDX_MOUSE_CURSOR]) {
+                // Cursor shapes are variable length, so they bypass the async
+                // callback queue. Layout: u16 width, u16 height, u16 hotspotX,
+                // u16 hotspotY, then width*height*4 bytes of RGBA8888.
+                BYTE_BUFFER bb;
+                uint16_t curW = 0, curH = 0, hotX = 0, hotY = 0;
+
+                BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr),
+                                          packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
+                BbGet16(&bb, &curW);
+                BbGet16(&bb, &curH);
+                BbGet16(&bb, &hotX);
+                BbGet16(&bb, &hotY);
+
+                const size_t need = (size_t)curW * curH * 4;
+                if (curW > 0 && curH > 0 && curW <= 256 && curH <= 256 &&
+                    packetLength >= sizeof(*ctlHdr) + 8 + need &&
+                    ListenerCallbacks.setMouseCursor != NULL) {
+                    const uint8_t* pixels = ((const uint8_t*)ctlHdr) + sizeof(*ctlHdr) + 8;
+                    ListenerCallbacks.setMouseCursor(curW, curH, hotX, hotY, pixels);
+                }
             }
             else if (ctlHdr->type == packetTypes[IDX_TERMINATION]) {
                 BYTE_BUFFER bb;
