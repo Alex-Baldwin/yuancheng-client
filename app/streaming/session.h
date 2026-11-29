@@ -121,6 +121,11 @@ public:
         return m_OverlayManager;
     }
 
+    int getCurrentBitrateKbps() const
+    {
+        return m_CurrentBitrateKbps;
+    }
+
     void flushWindowEvents();
 
     void setShouldExit(bool quitHostApp = false);

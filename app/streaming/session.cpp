@@ -221,22 +221,6 @@ void Session::handleLossRateSample(int lossPercent)
 {
     m_LastLossPercent = lossPercent;
 
-    // Feed the debug overlay once per sample period. These are exactly the
-    // values the adaptive controller acts on, so what the user sees matches
-    // what drives the bitrate decisions.
-    if (m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug)) {
-        uint32_t rttMs = 0;
-        uint32_t rttVarianceMs = 0;
-        LiGetEstimatedRttInfo(&rttMs, &rttVarianceMs);
-
-        const QString line = QStringLiteral("%1k  %2%  %3ms")
-                                 .arg(m_CurrentBitrateKbps)
-                                 .arg(lossPercent)
-                                 .arg(rttMs);
-        const QByteArray utf8 = line.toUtf8();
-        m_OverlayManager.updateOverlayText(Overlay::OverlayDebug, utf8.constData());
-    }
-
     constexpr int kLossThresholdPercent = 5;
     constexpr int kSevereLossPercent = 30;
     constexpr int kBadSamplesToDownshift = 3;   // ~3 s at a 1 s sample period
