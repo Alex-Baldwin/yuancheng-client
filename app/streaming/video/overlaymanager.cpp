@@ -9,8 +9,10 @@ OverlayManager::OverlayManager() :
 {
     memset(m_Overlays, 0, sizeof(m_Overlays));
 
-    m_Overlays[OverlayType::OverlayDebug].color = {0x90, 0x90, 0x30, 0xB0};
-    m_Overlays[OverlayType::OverlayDebug].fontSize = 14;
+    // Dim and translucent: the stats panel should be readable when looked at,
+    // but must not compete with the remote content underneath it.
+    m_Overlays[OverlayType::OverlayDebug].color = {0x60, 0x60, 0x20, 0x80};
+    m_Overlays[OverlayType::OverlayDebug].fontSize = 13;
 
     m_Overlays[OverlayType::OverlayStatusUpdate].color = {0xCC, 0x00, 0x00, 0xFF};
     m_Overlays[OverlayType::OverlayStatusUpdate].fontSize = 36;
