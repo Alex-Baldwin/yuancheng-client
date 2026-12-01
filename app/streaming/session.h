@@ -295,6 +295,16 @@ private:
     int m_LastLossPercent;
     int m_LastSamplePeriodMs;
 
+    // Frame rate tiering state (Sunshine 0x5508 extension). The encoder is
+    // capped to a fraction of the requested frame rate while the bitrate sits
+    // below the user's target, so a starved link keeps a handful of legible
+    // frames per second instead of twice as many mushier ones.
+    int m_CurrentFpsCap;
+    int m_PendingFpsCap;
+    qint64 m_PendingFpsSinceMs;
+    bool m_FpsCapUnsupported;
+    void updateFpsCapForBitrate();
+
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
 

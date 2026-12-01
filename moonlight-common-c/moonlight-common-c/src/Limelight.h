@@ -1042,6 +1042,16 @@ void LiRequestIdrFrame(void);
 // connected host does not support runtime bitrate changes.
 int LiSendBitrateChange(int kbps);
 
+// LiSendFpsChange() asks the host to cap the encoder at a given frame rate
+// without tearing down the stream. Dropping the frame rate is the cheapest way
+// to keep a low-bitrate link usable: each remaining frame gets a proportionally
+// larger slice of the budget, so the picture stays legible instead of turning
+// into mush at the original rate.
+//
+// Returns 0 if the request was accepted for transmission, -1 if it could not be
+// sent, or -2 if the connected host does not support runtime FPS changes.
+int LiSendFpsChange(int fps);
+
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported

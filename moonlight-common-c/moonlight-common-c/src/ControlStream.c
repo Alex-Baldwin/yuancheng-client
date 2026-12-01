@@ -145,6 +145,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_DS_ADAPTIVE_TRIGGERS 12
 #define IDX_SET_BITRATE 13
 #define IDX_MOUSE_CURSOR 14
+#define IDX_SET_FPS 15
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -221,6 +222,7 @@ static const short packetTypesGen7Enc[] = {
     0x5503, // Set Adaptive Triggers (Sunshine protocol extension)
     0x5505, // Set bitrate (Sunshine protocol extension)
     0x5507, // Mouse cursor shape (Sunshine protocol extension)
+    0x5508, // Set FPS cap (Sunshine protocol extension)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -2149,5 +2151,33 @@ int LiSendBitrateChange(int kbps) {
     }
 
     Limelog("Set Bitrate: %d kbps\n", kbps);
+    return 0;
+}
+
+int LiSendFpsChange(int fps) {
+    uint32_t payload;
+
+    // 0x5508 is a Sunshine protocol extension like 0x5505 above: only the
+    // encrypted Gen 7 control stream can carry it.
+    if (!IS_SUNSHINE() || !encryptedControlStream || peer == NULL) {
+        return -2;
+    }
+
+    if (fps <= 0) {
+        return -1;
+    }
+
+    payload = LE32((uint32_t)fps);
+    if (!sendMessageAndForget(packetTypes[IDX_SET_FPS],
+                              sizeof(payload),
+                              &payload,
+                              CTRL_CHANNEL_GENERIC,
+                              ENET_PACKET_FLAG_RELIABLE,
+                              false)) {
+        Limelog("Set FPS: Transaction failed: %d\n", (int)LastSocketError());
+        return -1;
+    }
+
+    Limelog("Set FPS: %d\n", fps);
     return 0;
 }

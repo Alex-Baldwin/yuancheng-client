@@ -756,6 +756,88 @@ Flickable {
                     onValueChanged: StreamingPreferences.adaptiveUpshiftStepKbps = value
                 }
 
+                CheckBox {
+                    id: adaptiveFpsCapCheck
+                    hoverEnabled: true
+                    text: qsTr("Lower frame rate when bitrate drops")
+                    font.pointSize: 12
+                    checked: StreamingPreferences.adaptiveFpsCapEnabled
+                    onCheckedChanged: {
+                        StreamingPreferences.adaptiveFpsCapEnabled = checked
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 5000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("When the adaptive controller has to give up bandwidth, the host " +
+                                       "also drops the encoder frame rate. Fewer frames get a bigger " +
+                                       "share of the bitrate, so the picture stays readable instead of " +
+                                       "turning into blocks. Requires a Sunshine host with the 0x5508 extension.")
+                }
+
+                Label {
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    font.pointSize: 11
+                    opacity: 0.8
+                    text: qsTr("Frame rate tiers, as a share of the requested %1 fps. Tiers apply " +
+                               "while the current bitrate is below 30%, 50% and 80% of your bitrate " +
+                               "setting respectively; above 80% the full frame rate is used.")
+                          .arg(StreamingPreferences.fps)
+                }
+
+                Label {
+                    width: parent.width
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    text: qsTr("Frame rate below 30% of target (%)")
+                }
+
+                SpinBox {
+                    id: adaptiveFpsLowSpin
+                    editable: true
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    from: 5
+                    to: 100
+                    stepSize: 5
+                    value: StreamingPreferences.adaptiveFpsLowPercent
+                    onValueChanged: StreamingPreferences.adaptiveFpsLowPercent = value
+                }
+
+                Label {
+                    width: parent.width
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    text: qsTr("Frame rate below 50% of target (%)")
+                }
+
+                SpinBox {
+                    id: adaptiveFpsMidSpin
+                    editable: true
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    from: 5
+                    to: 100
+                    stepSize: 5
+                    value: StreamingPreferences.adaptiveFpsMidPercent
+                    onValueChanged: StreamingPreferences.adaptiveFpsMidPercent = value
+                }
+
+                Label {
+                    width: parent.width
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    text: qsTr("Frame rate below 80% of target (%)")
+                }
+
+                SpinBox {
+                    id: adaptiveFpsHighSpin
+                    editable: true
+                    visible: StreamingPreferences.adaptiveFpsCapEnabled
+                    from: 5
+                    to: 100
+                    stepSize: 5
+                    value: StreamingPreferences.adaptiveFpsHighPercent
+                    onValueChanged: StreamingPreferences.adaptiveFpsHighPercent = value
+                }
+
                 Label {
                     width: parent.width
                     id: windowModeTitle

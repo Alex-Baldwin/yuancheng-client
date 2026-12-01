@@ -17,6 +17,10 @@
 #define SER_BITRATE "bitrate"
 #define SER_ADAPTIVE_MIN_BITRATE "adaptiveminbitrate"
 #define SER_ADAPTIVE_UPSHIFT_STEP "adaptiveupshiftstep"
+#define SER_ADAPTIVE_FPS_CAP_ENABLED "adaptivefpscapenabled"
+#define SER_ADAPTIVE_FPS_LOW_PERCENT "adaptivefpslowpercent"
+#define SER_ADAPTIVE_FPS_MID_PERCENT "adaptivefpsmidpercent"
+#define SER_ADAPTIVE_FPS_HIGH_PERCENT "adaptivefpshighpercent"
 #define SER_UNLOCK_BITRATE "unlockbitrate"
 #define SER_AUTOADJUSTBITRATE "autoadjustbitrate"
 #define SER_FULLSCREEN "fullscreen"
@@ -134,6 +138,10 @@ void StreamingPreferences::reload()
     // saturated, climb back in small increments when it recovers.
     adaptiveMinBitrateKbps = settings.value(SER_ADAPTIVE_MIN_BITRATE, 200).toInt();
     adaptiveUpshiftStepKbps = settings.value(SER_ADAPTIVE_UPSHIFT_STEP, 100).toInt();
+    adaptiveFpsCapEnabled = settings.value(SER_ADAPTIVE_FPS_CAP_ENABLED, true).toBool();
+    adaptiveFpsLowPercent = settings.value(SER_ADAPTIVE_FPS_LOW_PERCENT, 30).toInt();
+    adaptiveFpsMidPercent = settings.value(SER_ADAPTIVE_FPS_MID_PERCENT, 50).toInt();
+    adaptiveFpsHighPercent = settings.value(SER_ADAPTIVE_FPS_HIGH_PERCENT, 75).toInt();
     unlockBitrate = settings.value(SER_UNLOCK_BITRATE, false).toBool();
     autoAdjustBitrate = settings.value(SER_AUTOADJUSTBITRATE, true).toBool();
     enableVsync = settings.value(SER_VSYNC, true).toBool();
@@ -336,6 +344,10 @@ void StreamingPreferences::save()
     settings.setValue(SER_BITRATE, bitrateKbps);
     settings.setValue(SER_ADAPTIVE_MIN_BITRATE, adaptiveMinBitrateKbps);
     settings.setValue(SER_ADAPTIVE_UPSHIFT_STEP, adaptiveUpshiftStepKbps);
+    settings.setValue(SER_ADAPTIVE_FPS_CAP_ENABLED, adaptiveFpsCapEnabled);
+    settings.setValue(SER_ADAPTIVE_FPS_LOW_PERCENT, adaptiveFpsLowPercent);
+    settings.setValue(SER_ADAPTIVE_FPS_MID_PERCENT, adaptiveFpsMidPercent);
+    settings.setValue(SER_ADAPTIVE_FPS_HIGH_PERCENT, adaptiveFpsHighPercent);
     settings.setValue(SER_UNLOCK_BITRATE, unlockBitrate);
     settings.setValue(SER_AUTOADJUSTBITRATE, autoAdjustBitrate);
     settings.setValue(SER_VSYNC, enableVsync);

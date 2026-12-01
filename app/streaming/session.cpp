@@ -262,6 +262,12 @@ void Session::handleLossRateSample(int lossPercent)
 {
     m_LastLossPercent = lossPercent;
 
+    // Keep the frame rate tier in sync even when the bitrate controller has no
+    // reason to move: this callback is the only thing in the session that fires
+    // on a fixed one-second cadence, and the dwell timer needs that cadence to
+    // expire promptly once a tier has settled.
+    updateFpsCapForBitrate();
+
     // Loss on a shared or wireless link routinely sits at a few percent without
     // harming interactive use. Treating 5% as congestion kept the controller in
     // a permanent downshift on a healthy 7% link, pinning the bitrate at the
@@ -411,6 +417,93 @@ void Session::applyBitrateChange(int newBitrateKbps)
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "Runtime bitrate changed: %d -> %d kbps (user setting: %d kbps)",
                 oldBitrate, newBitrateKbps, m_UserBitrateKbps);
+
+    // React immediately when a downshift crosses a tier. The per-sample call in
+    // handleLossRateSample() is only there to recover tiers when the bitrate
+    // sits still for long stretches.
+    updateFpsCapForBitrate();
+}
+
+void Session::updateFpsCapForBitrate()
+{
+    if (!m_Preferences->adaptiveFpsCapEnabled || m_FpsCapUnsupported) {
+        return;
+    }
+
+    if (m_ActiveVideoFrameRate <= 0 || m_UserBitrateKbps <= 0) {
+        return;
+    }
+
+    // Tiering keys off the ratio between the rate the controller currently
+    // allows and the rate the user asked for, never off absolute kbps. A fixed
+    // table stops meaning anything the moment the target moves from 3 Mbps to
+    // 50 Mbps; the ratio keeps the same tiers meaningful at any setting.
+    const int ratioPercent = m_CurrentBitrateKbps * 100 / m_UserBitrateKbps;
+
+    const int lowPercent = qBound(5, m_Preferences->adaptiveFpsLowPercent, 100);
+    const int midPercent = qBound(lowPercent, m_Preferences->adaptiveFpsMidPercent, 100);
+    const int highPercent = qBound(midPercent, m_Preferences->adaptiveFpsHighPercent, 100);
+
+    int targetPercent;
+    if (ratioPercent < 30) {
+        targetPercent = lowPercent;
+    }
+    else if (ratioPercent < 50) {
+        targetPercent = midPercent;
+    }
+    else if (ratioPercent < 80) {
+        targetPercent = highPercent;
+    }
+    else {
+        targetPercent = 100;
+    }
+
+    // Never ask for less than 5 fps: below that the display stops updating
+    // often enough to be usable and the bitrate controller will have bottomed
+    // out long before.
+    const int targetFps = qMax(5, m_ActiveVideoFrameRate * targetPercent / 100);
+
+    if (targetFps == m_CurrentFpsCap) {
+        m_PendingFpsCap = targetFps;
+        return;
+    }
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    // Tier edges and bitrate samples advance in lockstep, so a ratio hovering
+    // on a boundary would otherwise flip the cap every second. Require a new
+    // tier to hold for a few seconds before committing to it.
+    constexpr qint64 kFpsTierDwellMs = 3000;
+    if (targetFps != m_PendingFpsCap) {
+        m_PendingFpsCap = targetFps;
+        m_PendingFpsSinceMs = now;
+        return;
+    }
+
+    if (m_PendingFpsSinceMs != 0 && (now - m_PendingFpsSinceMs) < kFpsTierDwellMs) {
+        return;
+    }
+
+    const int err = LiSendFpsChange(targetFps);
+    if (err == -2) {
+        // Stock Sunshine has no 0x5508 handler. Give up permanently rather than
+        // retrying a message the host will never accept.
+        m_FpsCapUnsupported = true;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Runtime FPS cap is not supported by this host; frame rate tiering disabled");
+        return;
+    }
+    else if (err != 0) {
+        // Transmission failed. Leave m_CurrentFpsCap alone so the next sample
+        // retries instead of silently pretending the cap was applied.
+        return;
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Runtime FPS cap changed: %d -> %d fps (bitrate %d/%d kbps = %d%%)",
+                m_CurrentFpsCap, targetFps, m_CurrentBitrateKbps, m_UserBitrateKbps, ratioPercent);
+
+    m_CurrentFpsCap = targetFps;
 }
 
 void Session::clSetHdrMode(bool enabled)
@@ -561,6 +654,13 @@ int Session::drSetup(int videoFormat, int width, int height, int frameRate, void
     s_ActiveSession->m_ActiveVideoWidth = width;
     s_ActiveSession->m_ActiveVideoHeight = height;
     s_ActiveSession->m_ActiveVideoFrameRate = frameRate;
+
+    // Start at full frame rate: tiering only ever lowers it once the bitrate
+    // controller has actually had to give up bandwidth.
+    s_ActiveSession->m_CurrentFpsCap = frameRate;
+    s_ActiveSession->m_PendingFpsCap = frameRate;
+    s_ActiveSession->m_PendingFpsSinceMs = 0;
+    s_ActiveSession->m_FpsCapUnsupported = false;
 
     // Defer decoder setup until we've started streaming so we
     // don't have to hide and show the SDL window (which seems to
@@ -800,6 +900,10 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_LossGoodStreak(0),
       m_LastBitrateSwitchMs(0),
       m_SessionStartMs(0),
+      m_CurrentFpsCap(0),
+      m_PendingFpsCap(0),
+      m_PendingFpsSinceMs(0),
+      m_FpsCapUnsupported(false),
       m_AsyncConnectionSuccess(false),
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
