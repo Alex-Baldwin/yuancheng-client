@@ -10,7 +10,11 @@
 
 #include "automation.h"
 
-#ifdef Q_OS_WIN
+// Use the compiler's own platform macro rather than Qt's Q_OS_WIN: this
+// translation unit includes no Qt headers, so Q_OS_WIN would never be defined
+// and the whole implementation would compile away, leaving undefined symbols
+// at link time.
+#ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -232,4 +236,4 @@ void AutomationBridge::inputClientLoop() {
     }
 }
 
-#endif  // Q_OS_WIN
+#endif  // _WIN32
