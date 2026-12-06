@@ -10,10 +10,7 @@
 
 #include "automation.h"
 
-// Use the compiler's own platform macro rather than Qt's Q_OS_WIN: this
-// translation unit does not include any Qt headers, so Q_OS_WIN would never be
-// defined and the whole implementation would be compiled out.
-#ifdef _WIN32
+#ifdef Q_OS_WIN
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -22,7 +19,6 @@
 
 #include <cstring>
 #include <cstdio>
-#include <string>
 
 // moonlight-common-c 的输入 API
 #include "Limelight.h"
@@ -87,11 +83,12 @@ void AutomationBridge::stop() {
                     OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 
-    // Do not join here. Both workers block inside ConnectNamedPipe/ReadFile while
-    // waiting for a peer, so joining from the session cleanup path would stall the
-    // whole teardown. They observe m_Running going false and unwind on their own.
-    if (m_FrameThread.joinable()) m_FrameThread.detach();
-    if (m_InputThread.joinable()) m_InputThread.detach();
+    if (m_FrameThread.joinable()) m_FrameThread.join();
+    if (m_InputThread.joinable()) m_InputThread.join();
+}
+
+bool AutomationBridge::needsFrame() const {
+    return m_Running.load() && m_ClientConnected.load();
 }
 
 void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, int stride) {
@@ -125,7 +122,7 @@ void AutomationBridge::frameServerLoop() {
             pipe.c_str(),
             PIPE_ACCESS_OUTBOUND,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
+            PIPE_UNLIMITED_INSTANCES, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             Sleep(500);
             continue;
@@ -138,10 +135,20 @@ void AutomationBridge::frameServerLoop() {
             Sleep(200);
             continue;
         }
+        m_ClientConnected.store(true);
 
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
         while (m_Running && alive) {
+            // 关键：即使没有新帧也要探测连接状态。
+            // 否则客户端异常退出后服务端察觉不到，会一直占着这个实例，
+            // 后续任何客户端都连不进来（表现为 Connect 超时）。
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
+                alive = false;
+                break;
+            }
+
             if (!m_FrameDirty.exchange(false)) {
                 Sleep(4);          // 没有新帧时轻量等待，避免空转
                 continue;
@@ -181,6 +188,7 @@ void AutomationBridge::frameServerLoop() {
             delete[] snapshot;
         }
 
+        m_ClientConnected.store(false);
         DisconnectNamedPipe(h);
         CloseHandle(h);
     }
@@ -224,4 +232,4 @@ void AutomationBridge::inputClientLoop() {
     }
 }
 
-#endif  // _WIN32
+#endif  // Q_OS_WIN

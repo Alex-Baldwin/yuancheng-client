@@ -29,6 +29,9 @@ public:
     /** 会话结束调用：关闭管道与线程。 */
     void stop();
 
+    /** 外部是否已连接并需要帧。解码线程可据此跳过耗时的格式转换。 */
+    bool needsFrame() const;
+
     /**
      * 解码线程每解出一帧就调用一次。
      * @param data   BGRA 像素起始地址
@@ -61,4 +64,5 @@ private:
     int m_FrameH = 0;
     int m_FrameStride = 0;
     std::atomic<bool> m_FrameDirty{false};
+    std::atomic<bool> m_ClientConnected{false};
 };

@@ -1,6 +1,7 @@
 #include <Limelight.h>
 #include "ffmpeg.h"
 #include "utils.h"
+#include "streaming/automation.h"
 #include "streaming/session.h"
 
 #include <h264_stream.h>
@@ -8,6 +9,7 @@
 extern "C" {
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
 }
 
 #include "ffmpeg-renderers/sdlvid.h"
@@ -2022,6 +2024,66 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     }
 
                     m_ActiveWndVideoStats.decodedFrames++;
+
+                    // Hand a half-resolution BGRA copy to the automation bridge. Decoded
+                    // frames are usually GPU surfaces (D3D11/DXVA2), so sws_scale cannot
+                    // read them directly - they must be downloaded first. The entire block
+                    // is skipped when no external client is attached, so normal streaming
+                    // pays nothing for it.
+                    if (AutomationBridge::instance().needsFrame()) {
+                        AVFrame* swFrame = nullptr;
+                        AVFrame* src = frame;
+
+                        if (frame->hw_frames_ctx != nullptr) {
+                            swFrame = av_frame_alloc();
+                            if (swFrame != nullptr &&
+                                    av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
+                                src = swFrame;
+                            }
+                            else {
+                                av_frame_free(&swFrame);
+                                src = nullptr;
+                            }
+                        }
+
+                        if (src != nullptr) {
+                            static SwsContext* swsCtx = nullptr;
+                            static int swsSrcW = 0, swsSrcH = 0;
+                            const int dstW = src->width / 2;
+                            const int dstH = src->height / 2;
+
+                            if (swsCtx == nullptr || swsSrcW != src->width || swsSrcH != src->height) {
+                                sws_freeContext(swsCtx);
+                                swsCtx = sws_getContext(src->width, src->height,
+                                                        (AVPixelFormat)src->format,
+                                                        dstW, dstH, AV_PIX_FMT_BGRA,
+                                                        SWS_BILINEAR, nullptr, nullptr, nullptr);
+                                swsSrcW = src->width;
+                                swsSrcH = src->height;
+                            }
+
+                            if (swsCtx != nullptr) {
+                                static uint8_t* automationBuf = nullptr;
+                                static int automationBufSize = 0;
+                                const int need = dstW * dstH * 4;
+
+                                if (automationBuf == nullptr || automationBufSize < need) {
+                                    delete[] automationBuf;
+                                    automationBuf = new uint8_t[need];
+                                    automationBufSize = need;
+                                }
+
+                                uint8_t* dstData[4] = { automationBuf, nullptr, nullptr, nullptr };
+                                int dstLinesize[4] = { dstW * 4, 0, 0, 0 };
+                                sws_scale(swsCtx, src->data, src->linesize, 0, src->height,
+                                          dstData, dstLinesize);
+                                AutomationBridge::instance().submitFrame(automationBuf, dstW, dstH,
+                                                                         dstW * 4);
+                            }
+                        }
+
+                        av_frame_free(&swFrame);
+                    }
 
                     // Queue the frame for rendering (or render now if pacer is disabled)
                     m_Pacer->submitFrame(frame);
