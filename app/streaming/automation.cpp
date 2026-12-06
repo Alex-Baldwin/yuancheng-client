@@ -1,0 +1,220 @@
+/*
+ * automation.cpp —— Moonlight 自动化桥实现
+ *
+ * 只在 Windows 下编译（用到 Win32 命名管道）。
+ * 发点击走 moonlight-common-c 的输入协议，因此：
+ *   - 不需要 SetCursorPos / SetForegroundWindow
+ *   - 不影响本地鼠标键盘
+ *   - 目标窗口被遮挡或最小化也能工作（帧来自解码缓冲，不是屏幕）
+ */
+
+#include "automation.h"
+
+#ifdef Q_OS_WIN
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <cstring>
+#include <cstdio>
+
+// moonlight-common-c 的输入 API
+#include "Limelight.h"
+
+namespace {
+
+inline void lockInit(void*& cs) {
+    if (!cs) {
+        auto* p = new CRITICAL_SECTION();
+        InitializeCriticalSection(p);
+        cs = p;
+    }
+}
+
+std::string framePipeName() {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "\\\\.\\pipe\\ml-frame-%lu",
+             static_cast<unsigned long>(GetCurrentProcessId()));
+    return buf;
+}
+
+std::string inputPipeName() {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "\\\\.\\pipe\\ml-input-%lu",
+             static_cast<unsigned long>(GetCurrentProcessId()));
+    return buf;
+}
+
+}  // namespace
+
+AutomationBridge& AutomationBridge::instance() {
+    static AutomationBridge s;
+    return s;
+}
+
+AutomationBridge::~AutomationBridge() {
+    stop();
+    if (m_FrameBuf) {
+        delete[] m_FrameBuf;
+        m_FrameBuf = nullptr;
+    }
+}
+
+void AutomationBridge::start() {
+    if (m_Running.exchange(true)) {
+        return;
+    }
+    lockInit(m_FrameLock);
+    m_FrameThread = std::thread(&AutomationBridge::frameServerLoop, this);
+    m_InputThread = std::thread(&AutomationBridge::inputClientLoop, this);
+}
+
+void AutomationBridge::stop() {
+    if (!m_Running.exchange(false)) {
+        return;
+    }
+    // 关掉管道以唤醒阻塞中的 ConnectNamedPipe / ReadFile
+    HANDLE h = CreateFileA(framePipeName().c_str(), GENERIC_READ, 0, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    h = CreateFileA(inputPipeName().c_str(), GENERIC_WRITE, 0, nullptr,
+                    OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+
+    if (m_FrameThread.joinable()) m_FrameThread.join();
+    if (m_InputThread.joinable()) m_InputThread.join();
+}
+
+void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, int stride) {
+    if (!m_Running || !data || width <= 0 || height <= 0) {
+        return;
+    }
+    if (!m_FrameLock) {
+        lockInit(m_FrameLock);
+    }
+    auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
+
+    EnterCriticalSection(cs);
+    const size_t need = static_cast<size_t>(stride) * height;
+    if (!m_FrameBuf || m_FrameW != width || m_FrameH != height || m_FrameStride != stride) {
+        delete[] m_FrameBuf;
+        m_FrameBuf = new uint8_t[need];
+        m_FrameW = width;
+        m_FrameH = height;
+        m_FrameStride = stride;
+    }
+    memcpy(m_FrameBuf, data, need);
+    m_FrameDirty.store(true, std::memory_order_release);
+    LeaveCriticalSection(cs);
+}
+
+void AutomationBridge::frameServerLoop() {
+    const std::string pipe = framePipeName();
+
+    while (m_Running) {
+        HANDLE h = CreateNamedPipeA(
+            pipe.c_str(),
+            PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            Sleep(500);
+            continue;
+        }
+
+        BOOL ok = ConnectNamedPipe(h, nullptr) ||
+                  GetLastError() == ERROR_PIPE_CONNECTED;
+        if (!ok) {
+            CloseHandle(h);
+            Sleep(200);
+            continue;
+        }
+
+        auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
+        bool alive = true;
+        while (m_Running && alive) {
+            if (!m_FrameDirty.exchange(false)) {
+                Sleep(4);          // 没有新帧时轻量等待，避免空转
+                continue;
+            }
+
+            // 拷一份出来再写，避免长时间持锁阻塞解码线程
+            int w, h_, stride;
+            uint8_t* snapshot = nullptr;
+            EnterCriticalSection(cs);
+            w = m_FrameW; h_ = m_FrameH; stride = m_FrameStride;
+            const size_t bytes = static_cast<size_t>(stride) * h_;
+            if (m_FrameBuf && bytes > 0) {
+                snapshot = new uint8_t[bytes];
+                memcpy(snapshot, m_FrameBuf, bytes);
+            }
+            LeaveCriticalSection(cs);
+
+            if (!snapshot) {
+                continue;
+            }
+
+            struct { uint32_t w, h, stride, bytes; } hdr;
+            hdr.w = static_cast<uint32_t>(w);
+            hdr.h = static_cast<uint32_t>(h_);
+            hdr.stride = static_cast<uint32_t>(stride);
+            hdr.bytes = static_cast<uint32_t>(stride * h_);
+
+            DWORD written = 0;
+            if (!WriteFile(h, &hdr, sizeof(hdr), &written, nullptr) ||
+                written != sizeof(hdr)) {
+                alive = false;
+            } else if (!WriteFile(h, snapshot, hdr.bytes, &written, nullptr) ||
+                       written != hdr.bytes) {
+                alive = false;
+            }
+
+            delete[] snapshot;
+        }
+
+        DisconnectNamedPipe(h);
+        CloseHandle(h);
+    }
+}
+
+void AutomationBridge::inputClientLoop() {
+    const std::string pipe = inputPipeName();
+
+    while (m_Running) {
+        HANDLE h = CreateFileA(pipe.c_str(), GENERIC_READ, 0, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            Sleep(500);            // 外部还没准备好，稍后重试
+            continue;
+        }
+
+        int32_t cmd[3];
+        while (m_Running) {
+            DWORD got = 0;
+            if (!ReadFile(h, cmd, sizeof(cmd), &got, nullptr) || got != sizeof(cmd)) {
+                break;             // 外部断开
+            }
+
+            const int x = cmd[0];
+            const int y = cmd[1];
+            const int holdMs = cmd[2] > 0 ? cmd[2] : 150;
+
+            // 参考尺寸用当前视频分辨率，服务端会按比例换取真实屏幕坐标
+            const int refW = m_FrameW > 0 ? m_FrameW : 2560;
+            const int refH = m_FrameH > 0 ? m_FrameH : 1070;
+
+            LiSendMousePositionEvent(static_cast<short>(x), static_cast<short>(y),
+                                     static_cast<short>(refW), static_cast<short>(refH));
+            Sleep(12);
+            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+            Sleep(holdMs);
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        }
+
+        CloseHandle(h);
+    }
+}
+
+#endif  // Q_OS_WIN
