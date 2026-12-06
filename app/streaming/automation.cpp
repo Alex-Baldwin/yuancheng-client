@@ -87,8 +87,11 @@ void AutomationBridge::stop() {
                     OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 
-    if (m_FrameThread.joinable()) m_FrameThread.join();
-    if (m_InputThread.joinable()) m_InputThread.join();
+    // Do not join here. Both workers block inside ConnectNamedPipe/ReadFile while
+    // waiting for a peer, so joining from the session cleanup path would stall the
+    // whole teardown. They observe m_Running going false and unwind on their own.
+    if (m_FrameThread.joinable()) m_FrameThread.detach();
+    if (m_InputThread.joinable()) m_InputThread.detach();
 }
 
 void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, int stride) {
