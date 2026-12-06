@@ -98,6 +98,13 @@ bool AutomationBridge::needsFrame() const {
 }
 
 void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, int stride) {
+    static int s_submitCount = 0;
+    if (++s_submitCount % 100 == 1) {
+        debugLog("submitFrame #%d %dx%d stride=%d data=%p running=%d connected=%d",
+                 s_submitCount, width, height, stride, static_cast<const void*>(data),
+                 static_cast<int>(m_Running.load()),
+                 static_cast<int>(m_ClientConnected.load()));
+    }
     if (!m_Running || !data || width <= 0 || height <= 0) {
         return;
     }

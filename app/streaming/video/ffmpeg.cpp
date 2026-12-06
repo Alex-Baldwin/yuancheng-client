@@ -2048,6 +2048,13 @@ void FFmpegVideoDecoder::decoderThreadProc()
                                 src = swFrame;
                             }
                             else {
+                                static int s_downloadFail = 0;
+                                if (++s_downloadFail % 50 == 1) {
+                                    AutomationBridge::debugLog(
+                                        "hw download failed #%d frameFmt=%d hwCtx=%p",
+                                        s_downloadFail, frame->format,
+                                        static_cast<void*>(frame->hw_frames_ctx));
+                                }
                                 av_frame_free(&swFrame);
                                 src = nullptr;
                             }
@@ -2058,8 +2065,25 @@ void FFmpegVideoDecoder::decoderThreadProc()
                             AutomationBridge::instance().submitFrame(
                                 src->data[0], src->width, src->height, src->linesize[0]);
                         }
+                        else {
+                            static int s_noBuf = 0;
+                            if (++s_noBuf % 50 == 1) {
+                                AutomationBridge::debugLog(
+                                    "no buffer to submit #%d src=%p data0=%p linesize0=%d",
+                                    s_noBuf, static_cast<void*>(src),
+                                    src != nullptr ? static_cast<void*>(src->data[0]) : nullptr,
+                                    src != nullptr ? src->linesize[0] : -1);
+                            }
+                        }
 
                         av_frame_free(&swFrame);
+                    }
+                    else {
+                        static int s_skip = 0;
+                        if (++s_skip % 300 == 1) {
+                            AutomationBridge::debugLog(
+                                "decoderThreadProc: needsFrame=false, skipped %d frames", s_skip);
+                        }
                     }
 
                     // Queue the frame for rendering (or render now if pacer is disabled)
