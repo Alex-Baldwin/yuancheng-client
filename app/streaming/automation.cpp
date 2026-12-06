@@ -144,14 +144,19 @@ void AutomationBridge::frameServerLoop() {
 
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
+        DWORD lastAliveCheck = GetTickCount();
         while (m_Running && alive) {
-            // 关键：即使没有新帧也要探测连接状态。
-            // 否则客户端异常退出后服务端察觉不到，会一直占着这个实例，
-            // 后续任何客户端都连不进来（表现为 Connect 超时）。
-            DWORD avail = 0;
-            if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
-                alive = false;
-                break;
+            // 定期探测客户端是否还在。注意不能用 PeekNamedPipe：
+            // 它是读操作，对 PIPE_ACCESS_OUTBOUND 的管道必然失败，
+            // 会把正常连接误判为断开。GetNamedPipeClientProcessId 才是正确做法。
+            const DWORD nowTick = GetTickCount();
+            if (nowTick - lastAliveCheck >= 1000) {
+                lastAliveCheck = nowTick;
+                ULONG clientPid = 0;
+                if (!GetNamedPipeClientProcessId(h, &clientPid) || clientPid == 0) {
+                    alive = false;
+                    break;
+                }
             }
 
             if (!m_FrameDirty.exchange(false)) {
