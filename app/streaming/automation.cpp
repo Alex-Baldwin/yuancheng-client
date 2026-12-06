@@ -10,7 +10,10 @@
 
 #include "automation.h"
 
-#ifdef Q_OS_WIN
+// Use the compiler's own platform macro rather than Qt's Q_OS_WIN: this
+// translation unit does not include any Qt headers, so Q_OS_WIN would never be
+// defined and the whole implementation would be compiled out.
+#ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -19,6 +22,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <string>
 
 // moonlight-common-c 的输入 API
 #include "Limelight.h"
@@ -217,4 +221,4 @@ void AutomationBridge::inputClientLoop() {
     }
 }
 
-#endif  // Q_OS_WIN
+#endif  // _WIN32
