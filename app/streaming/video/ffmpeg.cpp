@@ -9,7 +9,6 @@
 extern "C" {
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
-#include <libswscale/swscale.h>
 }
 
 #include "ffmpeg-renderers/sdlvid.h"
@@ -2025,11 +2024,12 @@ void FFmpegVideoDecoder::decoderThreadProc()
 
                     m_ActiveWndVideoStats.decodedFrames++;
 
-                    // Hand a half-resolution BGRA copy to the automation bridge. Decoded
-                    // frames are usually GPU surfaces (D3D11/DXVA2), so sws_scale cannot
-                    // read them directly - they must be downloaded first. The entire block
-                    // is skipped when no external client is attached, so normal streaming
-                    // pays nothing for it.
+                    // Hand the luma plane to the automation bridge. Recognition only needs
+                    // greyscale, and for NV12/YUV420 data[0] already IS the Y plane, so
+                    // there is no colour conversion at all - just one memcpy of width*height
+                    // bytes instead of 4x that for BGRA. Converting with sws_scale used to
+                    // produce vertical banding because the chroma plane was reinterpreted
+                    // with the wrong layout.
                     if (AutomationBridge::instance().needsFrame()) {
                         AVFrame* swFrame = nullptr;
                         AVFrame* src = frame;
@@ -2046,40 +2046,10 @@ void FFmpegVideoDecoder::decoderThreadProc()
                             }
                         }
 
-                        if (src != nullptr) {
-                            static SwsContext* swsCtx = nullptr;
-                            static int swsSrcW = 0, swsSrcH = 0;
-                            const int dstW = src->width / 2;
-                            const int dstH = src->height / 2;
-
-                            if (swsCtx == nullptr || swsSrcW != src->width || swsSrcH != src->height) {
-                                sws_freeContext(swsCtx);
-                                swsCtx = sws_getContext(src->width, src->height,
-                                                        (AVPixelFormat)src->format,
-                                                        dstW, dstH, AV_PIX_FMT_BGRA,
-                                                        SWS_BILINEAR, nullptr, nullptr, nullptr);
-                                swsSrcW = src->width;
-                                swsSrcH = src->height;
-                            }
-
-                            if (swsCtx != nullptr) {
-                                static uint8_t* automationBuf = nullptr;
-                                static int automationBufSize = 0;
-                                const int need = dstW * dstH * 4;
-
-                                if (automationBuf == nullptr || automationBufSize < need) {
-                                    delete[] automationBuf;
-                                    automationBuf = new uint8_t[need];
-                                    automationBufSize = need;
-                                }
-
-                                uint8_t* dstData[4] = { automationBuf, nullptr, nullptr, nullptr };
-                                int dstLinesize[4] = { dstW * 4, 0, 0, 0 };
-                                sws_scale(swsCtx, src->data, src->linesize, 0, src->height,
-                                          dstData, dstLinesize);
-                                AutomationBridge::instance().submitFrame(automationBuf, dstW, dstH,
-                                                                         dstW * 4);
-                            }
+                        if (src != nullptr &&
+                                src->data[0] != nullptr && src->linesize[0] > 0) {
+                            AutomationBridge::instance().submitFrame(
+                                src->data[0], src->width, src->height, src->linesize[0]);
                         }
 
                         av_frame_free(&swFrame);
