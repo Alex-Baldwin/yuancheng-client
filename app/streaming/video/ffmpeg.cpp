@@ -2036,6 +2036,13 @@ void FFmpegVideoDecoder::decoderThreadProc()
 
                         if (frame->hw_frames_ctx != nullptr) {
                             swFrame = av_frame_alloc();
+                            // Request NV12 explicitly. D3D11VA lists BGRA among its
+                            // transfer formats and av_hwframe_transfer_data() picks the
+                            // first one, which would hand us a 4x larger RGB readback
+                            // instead of the luma plane we actually want.
+                            if (swFrame != nullptr) {
+                                swFrame->format = AV_PIX_FMT_NV12;
+                            }
                             if (swFrame != nullptr &&
                                     av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
                                 src = swFrame;
