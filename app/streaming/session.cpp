@@ -1,5 +1,6 @@
 #include "session.h"
 #include "settings/streamingpreferences.h"
+#include "streaming/automation.h"
 #include "streaming/streamutils.h"
 #include "backend/richpresencemanager.h"
 
@@ -1613,6 +1614,9 @@ private:
         // LiStartConnection() and LiStopConnection().
         SDL_assert(m_Session->m_VideoDecoder == nullptr);
 
+        // Tear the automation bridge down before the connection state goes away.
+        AutomationBridge::instance().stop();
+
         // Finish cleanup of the connection state
         LiStopConnection();
 
@@ -2053,6 +2057,11 @@ bool Session::startConnectionAsync()
     }
 
     emit connectionStarted();
+
+    // Bring up the automation bridge now that the stream is live: it exposes the
+    // decoded frames and accepts synthetic clicks over named pipes.
+    AutomationBridge::instance().start();
+
     return true;
 }
 
