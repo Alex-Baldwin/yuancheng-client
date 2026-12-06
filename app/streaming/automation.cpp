@@ -145,6 +145,7 @@ void AutomationBridge::frameServerLoop() {
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
         DWORD lastAliveCheck = GetTickCount();
+        DWORD lastHeartbeat = GetTickCount();
         while (m_Running && alive) {
             // 定期探测客户端是否还在。注意不能用 PeekNamedPipe：
             // 它是读操作，对 PIPE_ACCESS_OUTBOUND 的管道必然失败，
@@ -160,6 +161,22 @@ void AutomationBridge::frameServerLoop() {
             }
 
             if (!m_FrameDirty.exchange(false)) {
+                // 没有新帧时每 500ms 发一个空包头（全零）当心跳。两个作用：
+                //   1. 让对端确认连接仍然活着；
+                //   2. 客户端如果已经异常退出，WriteFile 会立刻失败，我们就能
+                //      及时 alive=false 断开并重建实例。否则这个实例会被一直
+                //      占着，后续连接全部 ERROR_PIPE_BUSY(231)。
+                const DWORD hbTick = GetTickCount();
+                if (hbTick - lastHeartbeat >= 500) {
+                    lastHeartbeat = hbTick;
+                    struct { uint32_t w, h, stride, bytes; } hb = { 0, 0, 0, 0 };
+                    DWORD hbWritten = 0;
+                    if (!WriteFile(h, &hb, sizeof(hb), &hbWritten, nullptr) ||
+                        hbWritten != sizeof(hb)) {
+                        alive = false;
+                        break;
+                    }
+                }
                 Sleep(4);          // 没有新帧时轻量等待，避免空转
                 continue;
             }
