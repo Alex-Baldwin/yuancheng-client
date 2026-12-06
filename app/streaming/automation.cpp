@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <string>
 
 // moonlight-common-c 的输入 API
 #include "Limelight.h"
