@@ -44,6 +44,9 @@ public:
      */
     void submitFrame(const uint8_t* data, int width, int height, int stride);
 
+    /** 追加一行带时间戳的日志到 %TEMP%\ml-automation.log，打开失败时静默忽略。 */
+    static void debugLog(const char* fmt, ...);
+
 private:
     AutomationBridge() = default;
     ~AutomationBridge();

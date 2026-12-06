@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <cstdarg>
 #include <string>
 
 // moonlight-common-c 的输入 API
@@ -221,6 +222,36 @@ void AutomationBridge::frameServerLoop() {
     }
 }
 
+void AutomationBridge::debugLog(const char* fmt, ...) {
+    char path[MAX_PATH];
+    const DWORD len = GetTempPathA(MAX_PATH, path);
+    if (len == 0 || len >= MAX_PATH) {
+        return;
+    }
+    if (strcat_s(path, MAX_PATH, "ml-automation.log") != 0) {
+        return;
+    }
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path, "a") != 0 || fp == nullptr) {
+        return;
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(fp, "%04d-%02d-%02d %02d:%02d:%02d.%03d ",
+            st.wYear, st.wMonth, st.wDay,
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+
+    fputc('\n', fp);
+    fclose(fp);
+}
+
 void AutomationBridge::inputClientLoop() {
     const std::string pipe = inputPipeName();
 
@@ -247,12 +278,19 @@ void AutomationBridge::inputClientLoop() {
             const int refW = m_FrameW > 0 ? m_FrameW : 2560;
             const int refH = m_FrameH > 0 ? m_FrameH : 1070;
 
-            LiSendMousePositionEvent(static_cast<short>(x), static_cast<short>(y),
-                                     static_cast<short>(refW), static_cast<short>(refH));
+            const int posRet = LiSendMousePositionEvent(
+                static_cast<short>(x), static_cast<short>(y),
+                static_cast<short>(refW), static_cast<short>(refH));
             Sleep(12);
-            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+            const int pressRet = LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
             Sleep(holdMs);
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+
+            debugLog("click x=%d y=%d hold=%d ref=%dx%d pos=%d press=%d release=%d "
+                     "hostFeatures=0x%08X frame=%dx%d",
+                     x, y, holdMs, refW, refH, posRet, pressRet, releaseRet,
+                     static_cast<unsigned>(LiGetHostFeatureFlags()),
+                     m_FrameW, m_FrameH);
         }
 
         CloseHandle(h);
