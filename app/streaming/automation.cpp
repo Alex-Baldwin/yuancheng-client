@@ -156,6 +156,7 @@ void AutomationBridge::frameServerLoop() {
             continue;
         }
         m_ClientConnected.store(true);
+        debugLog("frame: connected");
 
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
@@ -231,6 +232,7 @@ void AutomationBridge::frameServerLoop() {
         }
 
         m_ClientConnected.store(false);
+        debugLog("frame: disconnected");
         DisconnectNamedPipe(h);
         CloseHandle(h);
     }
