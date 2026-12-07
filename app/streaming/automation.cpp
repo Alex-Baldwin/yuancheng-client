@@ -97,7 +97,7 @@ bool AutomationBridge::needsFrame() const {
     const bool running = m_Running.load();
     const bool connected = m_ClientConnected.load();
     static int s_probeCount = 0;
-    if ((++s_probeCount % 100) == 1) {
+    if ((++s_probeCount % 2000) == 1) {
         debugLog("needsFrame #%d: running=%d connected=%d",
                  s_probeCount, running ? 1 : 0, connected ? 1 : 0);
     }
@@ -136,6 +136,7 @@ void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, i
 
 void AutomationBridge::frameServerLoop() {
     const std::string pipe = framePipeName();
+    debugLog("frame: loop enter");
 
     while (m_Running) {
         HANDLE h = CreateNamedPipeA(
@@ -144,19 +145,21 @@ void AutomationBridge::frameServerLoop() {
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
+            debugLog("frame: create failed err=%lu", GetLastError());
             Sleep(500);
             continue;
         }
 
         BOOL ok = ConnectNamedPipe(h, nullptr) ||
                   GetLastError() == ERROR_PIPE_CONNECTED;
+        debugLog("frame: connect ok=%d err=%lu", ok ? 1 : 0, ok ? 0UL : GetLastError());
         if (!ok) {
             CloseHandle(h);
             Sleep(200);
             continue;
         }
         m_ClientConnected.store(true);
-        debugLog("frame: connected");
+        debugLog("frame: connected=true");
 
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
@@ -231,10 +234,13 @@ void AutomationBridge::frameServerLoop() {
             delete[] snapshot;
         }
 
+        debugLog("frame: inner exit alive=%d running=%d", alive ? 1 : 0,
+                 m_Running.load() ? 1 : 0);
         m_ClientConnected.store(false);
-        debugLog("frame: disconnected");
+        debugLog("frame: connected=false");
         DisconnectNamedPipe(h);
         CloseHandle(h);
+        debugLog("frame: disconnected, rebuild");
     }
 }
 
