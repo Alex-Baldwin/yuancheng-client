@@ -1,8 +1,81 @@
 #include "input.h"
 
+#include <algorithm>
+
 #include <Limelight.h>
 #include "SDL_compat.h"
 #include "streaming/streamutils.h"
+
+// Sends a mouse position as a normalized touch event. Touch coordinates are
+// resolution-independent on the host side, so this avoids the pixel-based
+// absolute-mouse mapping that breaks when the host desktop aspect ratio does
+// not match the stream. Returns false if the host does not support touch.
+static bool sendMouseAsTouch(SDL_Window* window, int streamWidth, int streamHeight,
+                             uint8_t eventType, int mouseX, int mouseY)
+{
+    if (!(LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+        return false;
+    }
+
+    int windowWidth, windowHeight;
+    SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+
+    SDL_Rect src, dst;
+    src.x = src.y = 0;
+    src.w = streamWidth;
+    src.h = streamHeight;
+    dst.x = dst.y = 0;
+    dst.w = windowWidth;
+    dst.h = windowHeight;
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+    if (dst.w <= 0 || dst.h <= 0) {
+        return false;
+    }
+
+    const int x = std::max(0, std::min(mouseX - dst.x, dst.w));
+    const int y = std::max(0, std::min(mouseY - dst.y, dst.h));
+
+    LiSendTouchEvent(eventType, 0,
+                     static_cast<float>(x) / dst.w,
+                     static_cast<float>(y) / dst.h,
+                     eventType == LI_TOUCH_EVENT_UP ? 0.0f : 1.0f,
+                     eventType == LI_TOUCH_EVENT_UP ? 0.0f : 1.0f,
+                     eventType == LI_TOUCH_EVENT_UP ? 0.0f : 1.0f,
+                     0);
+    return true;
+}
+
+// Moves the host cursor to a click point expressed in stream coordinates. The
+// value is resolution independent because the host maps it through the touch
+// port that was negotiated for the stream, not through the desktop resolution.
+static void sendAbsoluteMousePosition(SDL_Window* window, int streamWidth, int streamHeight,
+                                      int mouseX, int mouseY)
+{
+    int windowWidth, windowHeight;
+    SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+
+    SDL_Rect src, dst;
+    src.x = src.y = 0;
+    src.w = streamWidth;
+    src.h = streamHeight;
+    dst.x = dst.y = 0;
+    dst.w = windowWidth;
+    dst.h = windowHeight;
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+    if (dst.w <= 0 || dst.h <= 0) {
+        return;
+    }
+
+    const int x = std::max(0, std::min(mouseX - dst.x, dst.w));
+    const int y = std::max(0, std::min(mouseY - dst.y, dst.h));
+
+    LiSendMousePositionEvent(static_cast<short>(x * streamWidth / dst.w),
+                             static_cast<short>(y * streamHeight / dst.h),
+                             static_cast<short>(streamWidth),
+                             static_cast<short>(streamHeight));
+}
 
 void SdlInputHandler::notifyMouseLeave()
 {
@@ -49,8 +122,34 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
         return;
     }
     else if (m_AbsoluteMouseMode && !isMouseInVideoRegion(event->x, event->y) && event->state == SDL_PRESSED) {
-        // Ignore button presses outside the video region, but allow button releases
+        // Log but do not drop: a wrong video-region calculation must not make
+        // the whole mouse unusable. The host clamps the position anyway.
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Mouse press outside video region: %d,%d (sending anyway)",
+                    event->x, event->y);
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Mouse button: button=%d state=%d x=%d y=%d capture=%d absolute=%d",
+                event->button, event->state, event->x, event->y,
+                isCaptureActive(), m_AbsoluteMouseMode);
+
+    // In mouse-touch mode the left button is delivered as a touch event at the
+    // exact cursor position. Touch coordinates are normalized, so they survive
+    // host/stream resolution mismatches that break absolute mouse mapping.
+    if (m_MouseTouchMode && event->button == SDL_BUTTON_LEFT &&
+            sendMouseAsTouch(m_Window, m_StreamWidth, m_StreamHeight,
+                             event->state == SDL_PRESSED ? LI_TOUCH_EVENT_DOWN : LI_TOUCH_EVENT_UP,
+                             event->x, event->y)) {
         return;
+    }
+
+    // Only non-left buttons need an explicit position fix here. Sending one for
+    // the left button flips Sunshine into its delayed-left-release path, which
+    // gets stuck after a right click and swallows every later left click.
+    if (event->state == SDL_PRESSED && event->button != SDL_BUTTON_LEFT) {
+        sendAbsoluteMousePosition(m_Window, m_StreamWidth, m_StreamHeight,
+                                  event->x, event->y);
     }
 
     switch (event->button)
@@ -157,12 +256,27 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
                 m_PendingMouseButtonsAllUpOnVideoRegionLeave = false;
             }
         }
-        if (mouseInVideoRegion || m_MouseWasInVideoRegion || m_PendingMouseButtonsAllUpOnVideoRegionLeave) {
+        if (m_MouseTouchMode && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS)) {
+            // Dragging with the left button becomes a touch move at the same
+            // point. Hovering sends nothing, so the host cursor stays put and
+            // only the local cursor is visible.
+            if ((buttonState & SDL_BUTTON_LMASK) != 0) {
+                LiSendTouchEvent(LI_TOUCH_EVENT_MOVE, 0,
+                                 static_cast<float>(x) / dst.w,
+                                 static_cast<float>(y) / dst.h,
+                                 1.0f, 1.0f, 1.0f, 0);
+            }
+        }
+        else {
             LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
         }
 
         // Adjust the cursor visibility if applicable
         if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Video region transition: in=%d x=%d y=%d dst=%d,%d %dx%d window=%dx%d stream=%dx%d",
+                        mouseInVideoRegion, x, y, dst.x, dst.y, dst.w, dst.h,
+                        windowWidth, windowHeight, m_StreamWidth, m_StreamHeight);
             SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
             if (!mouseInVideoRegion && buttonState != 0) {
                 // If we still have a button pressed on leave, wait for that to come up

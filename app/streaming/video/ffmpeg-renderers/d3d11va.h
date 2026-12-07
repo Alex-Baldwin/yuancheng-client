@@ -90,7 +90,7 @@ private:
     DXGI_FORMAT m_TextureFormat;
     int m_DisplayWidth;
     int m_DisplayHeight;
-    AVColorTransferCharacteristic m_SwapChainColorTrc;
+    AVColorTransferCharacteristic m_LastColorTrc;
 
     bool m_AllowTearing;
 

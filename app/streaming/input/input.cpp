@@ -22,12 +22,17 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_FakeMouseCaptureActive(false),
       m_KeyboardCaptureActive(false),
       m_CaptureSystemKeysMode(prefs.captureSysKeysMode),
-      m_MouseCursorCapturedVisibilityState(SDL_DISABLE),
+      m_MouseCursorCapturedVisibilityState(SDL_ENABLE),
       m_LongPressTimer(0),
       m_StreamWidth(streamWidth),
       m_StreamHeight(streamHeight),
       m_AbsoluteMouseMode(prefs.absoluteMouseMode),
       m_AbsoluteTouchMode(prefs.absoluteTouchMode),
+      // Touch-based pointer delivery loses desktop semantics (hover, double
+      // click, drag-select) because the host sees a finger, not a mouse.
+      // Absolute mouse mode already maps through the touch port, so keep the
+      // native mouse path and only use it as an opt-in fallback.
+      m_MouseTouchMode(false),
       m_DisabledTouchFeedback(false),
       m_LeftButtonReleaseTimer(0),
       m_RightButtonReleaseTimer(0),
@@ -352,6 +357,11 @@ bool SdlInputHandler::isSystemKeyCaptureActive()
 
 void SdlInputHandler::setCaptureActive(bool active)
 {
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "setCaptureActive(%d): absolute=%d fake=%d relative=%d cursorState=%d",
+                active, m_AbsoluteMouseMode, m_FakeMouseCaptureActive,
+                SDL_GetRelativeMouseMode(), m_MouseCursorCapturedVisibilityState);
+
     if (active) {
         // If we're in relative mode, try to activate SDL's relative mouse mode
         if (m_AbsoluteMouseMode || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {

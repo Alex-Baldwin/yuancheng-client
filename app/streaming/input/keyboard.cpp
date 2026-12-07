@@ -195,8 +195,16 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         return;
     }
 
+    // Special key combos only apply while the pointer is over the video area.
+    // When the user has the host window focused but the pointer is elsewhere,
+    // they are working with local windows and expect local shortcuts to work.
+    int pointerX = 0;
+    int pointerY = 0;
+    SDL_GetMouseState(&pointerX, &pointerY);
+
     // Check for our special key combos
-    if ((event->state == SDL_PRESSED) &&
+    if (isMouseInVideoRegion(pointerX, pointerY) &&
+            (event->state == SDL_PRESSED) &&
             (event->keysym.mod & KMOD_CTRL) &&
             (event->keysym.mod & KMOD_ALT) &&
             (event->keysym.mod & KMOD_SHIFT)) {

@@ -9,8 +9,10 @@ OverlayManager::OverlayManager() :
 {
     memset(m_Overlays, 0, sizeof(m_Overlays));
 
-    m_Overlays[OverlayType::OverlayDebug].color = {0xD0, 0xD0, 0x00, 0xFF};
-    m_Overlays[OverlayType::OverlayDebug].fontSize = 20;
+    // Bright text at reduced opacity: readable against both light and dark
+    // content without the opaque block a dim colour would produce.
+    m_Overlays[OverlayType::OverlayDebug].color = {0xFF, 0xFF, 0xB0, 0x99};
+    m_Overlays[OverlayType::OverlayDebug].fontSize = 13;
 
     m_Overlays[OverlayType::OverlayStatusUpdate].color = {0xCC, 0x00, 0x00, 0xFF};
     m_Overlays[OverlayType::OverlayStatusUpdate].fontSize = 36;
@@ -113,14 +115,11 @@ SDL_Color OverlayManager::getOverlayColor(OverlayType type)
 
 void OverlayManager::setOverlayRenderer(IOverlayRenderer* renderer)
 {
-    QWriteLocker lock(&m_OverlayRendererLock);
     m_Renderer = renderer;
 }
 
 void OverlayManager::notifyOverlayUpdated(OverlayType type)
 {
-    QReadLocker lock(&m_OverlayRendererLock);
-
     if (m_Renderer == nullptr) {
         return;
     }
@@ -152,11 +151,13 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
         (void**)&m_Overlays[type].surface,
         m_Overlays[type].enabled ?
             // The _Wrapped variant is required for line breaks to work
+            // No outline: the drop shadow made the small panel read as a dark
+            // blob over bright content. A translucent fill alone is legible.
             RenderTextOutlinedWrapped(m_Overlays[type].font,
                                       m_Overlays[type].text,
                                       m_Overlays[type].color,
-                                      {0, 0, 0, 255},
-                                      4,
+                                      {0, 0, 0, 0},
+                                      0,
                                       1024)
             : nullptr);
 
