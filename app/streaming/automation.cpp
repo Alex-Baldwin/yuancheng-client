@@ -300,19 +300,38 @@ void AutomationBridge::inputClientLoop() {
             const int refW = m_FrameW > 0 ? m_FrameW : 2560;
             const int refH = m_FrameH > 0 ? m_FrameH : 1070;
 
-            const int posRet = LiSendMousePositionEvent(
-                static_cast<short>(x), static_cast<short>(y),
-                static_cast<short>(refW), static_cast<short>(refH));
-            Sleep(12);
-            const int pressRet = LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-            Sleep(holdMs);
-            const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            const uint32_t hostFlags = LiGetHostFeatureFlags();
+            // 归一化坐标必须是浮点除法：int/int 会截断成 0，触摸点会钉在左上角。
+            const float nx = static_cast<float>(x) / static_cast<float>(refW);
+            const float ny = static_cast<float>(y) / static_cast<float>(refH);
 
-            debugLog("click x=%d y=%d hold=%d ref=%dx%d pos=%d press=%d release=%d "
-                     "hostFeatures=0x%08X frame=%dx%d",
-                     x, y, holdMs, refW, refH, posRet, pressRet, releaseRet,
-                     static_cast<unsigned>(LiGetHostFeatureFlags()),
-                     m_FrameW, m_FrameH);
+            if (hostFlags & LI_FF_PEN_TOUCH_EVENTS) {
+                // 触摸路径不移动系统光标，按下/抬起之间不需要额外的位置同步
+                const int downRet = LiSendTouchEvent(
+                    LI_TOUCH_EVENT_DOWN, 0, nx, ny, 1.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+                Sleep(holdMs);
+                const int upRet = LiSendTouchEvent(
+                    LI_TOUCH_EVENT_UP, 0, nx, ny, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+
+                debugLog("click(touch) x=%d y=%d hold=%d ref=%dx%d norm=%.4f,%.4f "
+                         "down=%d up=%d hostFeatures=0x%08X frame=%dx%d",
+                         x, y, holdMs, refW, refH, nx, ny, downRet, upRet,
+                         hostFlags, m_FrameW, m_FrameH);
+            }
+            else {
+                const int posRet = LiSendMousePositionEvent(
+                    static_cast<short>(x), static_cast<short>(y),
+                    static_cast<short>(refW), static_cast<short>(refH));
+                Sleep(12);
+                const int pressRet = LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+                Sleep(holdMs);
+                const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+
+                debugLog("click(mouse) x=%d y=%d hold=%d ref=%dx%d pos=%d press=%d release=%d "
+                         "hostFeatures=0x%08X frame=%dx%d",
+                         x, y, holdMs, refW, refH, posRet, pressRet, releaseRet,
+                         hostFlags, m_FrameW, m_FrameH);
+            }
         }
 
         CloseHandle(h);
