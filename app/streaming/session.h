@@ -121,6 +121,11 @@ public:
         return m_OverlayManager;
     }
 
+    int getCurrentBitrateKbps() const
+    {
+        return m_CurrentBitrateKbps;
+    }
+
     void flushWindowEvents();
 
     void setShouldExit(bool quitHostApp = false);
@@ -224,6 +229,17 @@ private:
     void clSetAdaptiveTriggers(uint16_t controllerNumber, uint8_t eventFlags, uint8_t typeLeft, uint8_t typeRight, uint8_t *left, uint8_t *right);
 
     static
+    void clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodMs);
+
+    static
+    void clSetMouseCursor(uint16_t width, uint16_t height, uint16_t hotspotX,
+                          uint16_t hotspotY, const uint8_t *rgba);
+
+    void handleLossRateSample(int lossPercent);
+
+    void applyBitrateChange(int newBitrateKbps);
+
+    static
     int arInit(int audioConfiguration,
                const POPUS_MULTISTREAM_CONFIGURATION opusConfig,
                void* arContext, int arFlags);
@@ -254,6 +270,7 @@ private:
     SDL_Window* m_Window;
     IVideoDecoder* m_VideoDecoder;
     SDL_mutex* m_DecoderLock;
+    bool m_AudioDisabled;
     bool m_AudioMuted;
     Uint32 m_FullScreenFlag;
     QQuickWindow* m_QtWindow;
@@ -263,6 +280,30 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+
+    // Runtime bitrate adaptation state (Sunshine 0x5505 extension)
+    int m_UserBitrateKbps;
+    int m_CurrentBitrateKbps;
+    int m_LossBadStreak;
+    int m_LossGoodStreak;
+    uint32_t m_BaselineRttMs;
+    int m_RttBadStreak;
+    int m_RampFromKbps;
+    bool m_StartupFloorApplied;
+    qint64 m_LastBitrateSwitchMs;
+    qint64 m_SessionStartMs;
+    int m_LastLossPercent;
+    int m_LastSamplePeriodMs;
+
+    // Frame rate tiering state (Sunshine 0x5508 extension). The encoder is
+    // capped to a fraction of the requested frame rate while the bitrate sits
+    // below the user's target, so a starved link keeps a handful of legible
+    // frames per second instead of twice as many mushier ones.
+    int m_CurrentFpsCap;
+    int m_PendingFpsCap;
+    qint64 m_PendingFpsSinceMs;
+    bool m_FpsCapUnsupported;
+    void updateFpsCapForBitrate();
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
