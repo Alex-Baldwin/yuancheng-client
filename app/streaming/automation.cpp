@@ -10,7 +10,11 @@
 
 #include "automation.h"
 
-#ifdef Q_OS_WIN
+// Use the compiler's own platform macro rather than Qt's Q_OS_WIN: this
+// translation unit includes no Qt headers, so Q_OS_WIN would never be defined
+// and the whole implementation would compile away, leaving undefined symbols
+// at link time.
+#ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -19,6 +23,8 @@
 
 #include <cstring>
 #include <cstdio>
+#include <cstdarg>
+#include <string>
 
 // moonlight-common-c 的输入 API
 #include "Limelight.h"
@@ -87,7 +93,25 @@ void AutomationBridge::stop() {
     if (m_InputThread.joinable()) m_InputThread.join();
 }
 
+bool AutomationBridge::needsFrame() const {
+    const bool running = m_Running.load();
+    const bool connected = m_ClientConnected.load();
+    static int s_probeCount = 0;
+    if ((++s_probeCount % 100) == 1) {
+        debugLog("needsFrame #%d: running=%d connected=%d",
+                 s_probeCount, running ? 1 : 0, connected ? 1 : 0);
+    }
+    return running && connected;
+}
+
 void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, int stride) {
+    static int s_submitCount = 0;
+    if (++s_submitCount % 100 == 1) {
+        debugLog("submitFrame #%d %dx%d stride=%d data=%p running=%d connected=%d",
+                 s_submitCount, width, height, stride, static_cast<const void*>(data),
+                 static_cast<int>(m_Running.load()),
+                 static_cast<int>(m_ClientConnected.load()));
+    }
     if (!m_Running || !data || width <= 0 || height <= 0) {
         return;
     }
@@ -118,7 +142,7 @@ void AutomationBridge::frameServerLoop() {
             pipe.c_str(),
             PIPE_ACCESS_OUTBOUND,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
+            PIPE_UNLIMITED_INSTANCES, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             Sleep(500);
             continue;
@@ -131,11 +155,43 @@ void AutomationBridge::frameServerLoop() {
             Sleep(200);
             continue;
         }
+        m_ClientConnected.store(true);
 
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
+        DWORD lastAliveCheck = GetTickCount();
+        DWORD lastHeartbeat = GetTickCount();
         while (m_Running && alive) {
+            // 定期探测客户端是否还在。注意不能用 PeekNamedPipe：
+            // 它是读操作，对 PIPE_ACCESS_OUTBOUND 的管道必然失败，
+            // 会把正常连接误判为断开。GetNamedPipeClientProcessId 才是正确做法。
+            const DWORD nowTick = GetTickCount();
+            if (nowTick - lastAliveCheck >= 1000) {
+                lastAliveCheck = nowTick;
+                ULONG clientPid = 0;
+                if (!GetNamedPipeClientProcessId(h, &clientPid) || clientPid == 0) {
+                    alive = false;
+                    break;
+                }
+            }
+
             if (!m_FrameDirty.exchange(false)) {
+                // 没有新帧时每 500ms 发一个空包头（全零）当心跳。两个作用：
+                //   1. 让对端确认连接仍然活着；
+                //   2. 客户端如果已经异常退出，WriteFile 会立刻失败，我们就能
+                //      及时 alive=false 断开并重建实例。否则这个实例会被一直
+                //      占着，后续连接全部 ERROR_PIPE_BUSY(231)。
+                const DWORD hbTick = GetTickCount();
+                if (hbTick - lastHeartbeat >= 500) {
+                    lastHeartbeat = hbTick;
+                    struct { uint32_t w, h, stride, bytes; } hb = { 0, 0, 0, 0 };
+                    DWORD hbWritten = 0;
+                    if (!WriteFile(h, &hb, sizeof(hb), &hbWritten, nullptr) ||
+                        hbWritten != sizeof(hb)) {
+                        alive = false;
+                        break;
+                    }
+                }
                 Sleep(4);          // 没有新帧时轻量等待，避免空转
                 continue;
             }
@@ -174,9 +230,40 @@ void AutomationBridge::frameServerLoop() {
             delete[] snapshot;
         }
 
+        m_ClientConnected.store(false);
         DisconnectNamedPipe(h);
         CloseHandle(h);
     }
+}
+
+void AutomationBridge::debugLog(const char* fmt, ...) {
+    char path[MAX_PATH];
+    const DWORD len = GetTempPathA(MAX_PATH, path);
+    if (len == 0 || len >= MAX_PATH) {
+        return;
+    }
+    if (strcat_s(path, MAX_PATH, "ml-automation.log") != 0) {
+        return;
+    }
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path, "a") != 0 || fp == nullptr) {
+        return;
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(fp, "%04d-%02d-%02d %02d:%02d:%02d.%03d ",
+            st.wYear, st.wMonth, st.wDay,
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+
+    fputc('\n', fp);
+    fclose(fp);
 }
 
 void AutomationBridge::inputClientLoop() {
@@ -205,16 +292,23 @@ void AutomationBridge::inputClientLoop() {
             const int refW = m_FrameW > 0 ? m_FrameW : 2560;
             const int refH = m_FrameH > 0 ? m_FrameH : 1070;
 
-            LiSendMousePositionEvent(static_cast<short>(x), static_cast<short>(y),
-                                     static_cast<short>(refW), static_cast<short>(refH));
+            const int posRet = LiSendMousePositionEvent(
+                static_cast<short>(x), static_cast<short>(y),
+                static_cast<short>(refW), static_cast<short>(refH));
             Sleep(12);
-            LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+            const int pressRet = LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
             Sleep(holdMs);
-            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+
+            debugLog("click x=%d y=%d hold=%d ref=%dx%d pos=%d press=%d release=%d "
+                     "hostFeatures=0x%08X frame=%dx%d",
+                     x, y, holdMs, refW, refH, posRet, pressRet, releaseRet,
+                     static_cast<unsigned>(LiGetHostFeatureFlags()),
+                     m_FrameW, m_FrameH);
         }
 
         CloseHandle(h);
     }
 }
 
-#endif  // Q_OS_WIN
+#endif  // _WIN32

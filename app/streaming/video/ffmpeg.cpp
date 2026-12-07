@@ -1,6 +1,7 @@
 #include <Limelight.h>
 #include "ffmpeg.h"
 #include "utils.h"
+#include "streaming/automation.h"
 #include "streaming/session.h"
 
 #include <h264_stream.h>
@@ -2022,6 +2023,68 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     }
 
                     m_ActiveWndVideoStats.decodedFrames++;
+
+                    // Hand the luma plane to the automation bridge. Recognition only needs
+                    // greyscale, and for NV12/YUV420 data[0] already IS the Y plane, so
+                    // there is no colour conversion at all - just one memcpy of width*height
+                    // bytes instead of 4x that for BGRA. Converting with sws_scale used to
+                    // produce vertical banding because the chroma plane was reinterpreted
+                    // with the wrong layout.
+                    if (AutomationBridge::instance().needsFrame()) {
+                        AVFrame* swFrame = nullptr;
+                        AVFrame* src = frame;
+
+                        if (frame->hw_frames_ctx != nullptr) {
+                            swFrame = av_frame_alloc();
+                            // Request NV12 explicitly. D3D11VA lists BGRA among its
+                            // transfer formats and av_hwframe_transfer_data() picks the
+                            // first one, which would hand us a 4x larger RGB readback
+                            // instead of the luma plane we actually want.
+                            if (swFrame != nullptr) {
+                                swFrame->format = AV_PIX_FMT_NV12;
+                            }
+                            if (swFrame != nullptr &&
+                                    av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
+                                src = swFrame;
+                            }
+                            else {
+                                static int s_downloadFail = 0;
+                                if (++s_downloadFail % 50 == 1) {
+                                    AutomationBridge::debugLog(
+                                        "hw download failed #%d frameFmt=%d hwCtx=%p",
+                                        s_downloadFail, frame->format,
+                                        static_cast<void*>(frame->hw_frames_ctx));
+                                }
+                                av_frame_free(&swFrame);
+                                src = nullptr;
+                            }
+                        }
+
+                        if (src != nullptr &&
+                                src->data[0] != nullptr && src->linesize[0] > 0) {
+                            AutomationBridge::instance().submitFrame(
+                                src->data[0], src->width, src->height, src->linesize[0]);
+                        }
+                        else {
+                            static int s_noBuf = 0;
+                            if (++s_noBuf % 50 == 1) {
+                                AutomationBridge::debugLog(
+                                    "no buffer to submit #%d src=%p data0=%p linesize0=%d",
+                                    s_noBuf, static_cast<void*>(src),
+                                    src != nullptr ? static_cast<void*>(src->data[0]) : nullptr,
+                                    src != nullptr ? src->linesize[0] : -1);
+                            }
+                        }
+
+                        av_frame_free(&swFrame);
+                    }
+                    else {
+                        static int s_skip = 0;
+                        if (++s_skip % 300 == 1) {
+                            AutomationBridge::debugLog(
+                                "decoderThreadProc: needsFrame=false, skipped %d frames", s_skip);
+                        }
+                    }
 
                     // Queue the frame for rendering (or render now if pacer is disabled)
                     m_Pacer->submitFrame(frame);

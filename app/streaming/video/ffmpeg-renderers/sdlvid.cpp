@@ -1,6 +1,5 @@
 #include "sdlvid.h"
 
-#include "streaming/automation.h"
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
 
@@ -562,15 +561,6 @@ ReadbackRetry:
                          av_make_error_string(string, AV_ERROR_MAX_STRING_SIZE, err));
             goto Exit;
         }
-
-        // Hand the freshly converted BGRA frame to the automation bridge. This runs on
-        // the decoder thread and costs one memcpy; if no external client is attached the
-        // frame is dropped inside submitFrame().
-        AutomationBridge::instance().submitFrame(
-            pixels,
-            m_RgbFrame->width,
-            m_RgbFrame->height,
-            texturePitch);
     }
 
     SDL_RenderClear(m_Renderer);
