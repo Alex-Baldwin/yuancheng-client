@@ -123,6 +123,12 @@ public:
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
     Q_PROPERTY(int bitrateKbps MEMBER bitrateKbps NOTIFY bitrateChanged)
+    Q_PROPERTY(int adaptiveMinBitrateKbps MEMBER adaptiveMinBitrateKbps NOTIFY adaptiveBitrateChanged)
+    Q_PROPERTY(int adaptiveUpshiftStepKbps MEMBER adaptiveUpshiftStepKbps NOTIFY adaptiveBitrateChanged)
+    Q_PROPERTY(bool adaptiveFpsCapEnabled MEMBER adaptiveFpsCapEnabled NOTIFY adaptiveBitrateChanged)
+    Q_PROPERTY(int adaptiveFpsLowPercent MEMBER adaptiveFpsLowPercent NOTIFY adaptiveBitrateChanged)
+    Q_PROPERTY(int adaptiveFpsMidPercent MEMBER adaptiveFpsMidPercent NOTIFY adaptiveBitrateChanged)
+    Q_PROPERTY(int adaptiveFpsHighPercent MEMBER adaptiveFpsHighPercent NOTIFY adaptiveBitrateChanged)
     Q_PROPERTY(bool unlockBitrate MEMBER unlockBitrate NOTIFY unlockBitrateChanged)
     Q_PROPERTY(bool autoAdjustBitrate MEMBER autoAdjustBitrate NOTIFY autoAdjustBitrateChanged)
     Q_PROPERTY(bool enableVsync MEMBER enableVsync NOTIFY enableVsyncChanged)
@@ -165,6 +171,12 @@ public:
     int height;
     int fps;
     int bitrateKbps;
+    int adaptiveMinBitrateKbps;
+    int adaptiveUpshiftStepKbps;
+    bool adaptiveFpsCapEnabled;
+    int adaptiveFpsLowPercent;
+    int adaptiveFpsMidPercent;
+    int adaptiveFpsHighPercent;
     bool unlockBitrate;
     bool autoAdjustBitrate;
     bool enableVsync;
@@ -204,6 +216,7 @@ public:
 signals:
     void displayModeChanged();
     void bitrateChanged();
+    void adaptiveBitrateChanged();
     void unlockBitrateChanged();
     void autoAdjustBitrateChanged();
     void enableVsyncChanged();
