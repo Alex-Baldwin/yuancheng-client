@@ -1,6 +1,7 @@
 #include <Limelight.h>
 #include "ffmpeg.h"
 #include "utils.h"
+#include "streaming/automation.h"
 #include "streaming/session.h"
 
 #include <h264_stream.h>
@@ -77,20 +78,12 @@ bool FFmpegVideoDecoder::isHdrSupported()
 
 void FFmpegVideoDecoder::setHdrMode(bool enabled)
 {
-    m_FrontendRenderer->acquireRenderLock();
     m_FrontendRenderer->setHdrMode(enabled);
-    m_FrontendRenderer->releaseRenderLock();
 }
 
 bool FFmpegVideoDecoder::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 {
-    bool ret;
-
-    m_FrontendRenderer->acquireRenderLock();
-    ret = m_FrontendRenderer->notifyWindowChanged(info);
-    m_FrontendRenderer->releaseRenderLock();
-
-    return ret;
+    return m_FrontendRenderer->notifyWindowChanged(info);
 }
 
 int FFmpegVideoDecoder::getDecoderCapabilities()
@@ -296,6 +289,10 @@ void FFmpegVideoDecoder::reset()
     // need to delete in the renderer destructor.
     avcodec_free_context(&m_VideoDecoderCtx);
 
+    if (m_CurrentTestMode != TestMode::TestFrameOnly) {
+        Session::get()->getOverlayManager().setOverlayRenderer(nullptr);
+    }
+
     // If we have a separate frontend renderer, free that first
     if (m_FrontendRenderer != m_BackendRenderer) {
         delete m_FrontendRenderer;
@@ -497,6 +494,15 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
     m_StreamFps = params->frameRate;
     m_VideoFormat = params->videoFormat;
     m_CurrentTestMode = testMode;
+
+    // Don't bother initializing Pacer if we're not actually going to render
+    if (testMode != TestMode::TestFrameOnly) {
+        m_Pacer = new Pacer(m_FrontendRenderer, &m_ActiveWndVideoStats);
+        if (!m_Pacer->initialize(params->window, params->frameRate,
+                                 params->enableFramePacing || (params->enableVsync && (m_FrontendRenderer->getRendererAttributes() & RENDERER_ATTRIBUTE_FORCE_PACING)))) {
+            return false;
+        }
+    }
 
     m_VideoDecoderCtx = avcodec_alloc_context3(decoder);
     if (!m_VideoDecoderCtx) {
@@ -718,11 +724,11 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
             m_NeedsSpsFixup = false;
         }
 
-        m_Pacer = new Pacer(m_FrontendRenderer, &m_ActiveWndVideoStats);
-        if (!m_Pacer->initialize(params->window, params->frameRate,
-                                 params->enableFramePacing || (params->enableVsync && (m_FrontendRenderer->getRendererAttributes() & RENDERER_ATTRIBUTE_FORCE_PACING)))) {
-            return false;
-        }
+        // Tell overlay manager to use this frontend renderer
+        Session::get()->getOverlayManager().setOverlayRenderer(m_FrontendRenderer);
+
+        // Allow the renderer to perform final preparations for rendering
+        m_FrontendRenderer->prepareToRender();
 
         // Only create the decoder thread when instantiating the decoder for real. It will use APIs from
         // moonlight-common-c that can only be legally called with an established connection.
@@ -876,29 +882,18 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
 
     if (stats.receivedFps > 0) {
         if (m_VideoDecoderCtx != nullptr) {
-#ifdef DISPLAY_BITRATE
-            double avgVideoMbps = m_BwTracker.GetAverageMbps();
-            double peakVideoMbps = m_BwTracker.GetPeakMbps();
-#endif
+            // Measured throughput of the stream itself, which is what a user
+            // comparing against a remote-desktop tool wants to see.
+            const double avgVideoMbps = m_BwTracker.GetAverageMbps();
 
             ret = snprintf(&output[offset],
                            length - offset,
-                           "Video stream: %dx%d %.2f FPS (Codec: %s)\n"
-#ifdef DISPLAY_BITRATE
-                           "Bitrate: %.1f Mbps, Peak (%us): %.1f\n"
-#endif
-                           ,
+                           "%dx%d %.0ffps %s  tx %.0fk\n",
                            m_VideoDecoderCtx->width,
                            m_VideoDecoderCtx->height,
                            stats.totalFps,
-                           codecString
-#ifdef DISPLAY_BITRATE
-                           ,
-                           avgVideoMbps,
-                           m_BwTracker.GetWindowSeconds(),
-                           peakVideoMbps
-#endif
-                           );
+                           codecString,
+                           avgVideoMbps * 1000);
             if (ret < 0 || ret >= length - offset) {
                 SDL_assert(false);
                 return;
@@ -909,9 +904,7 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
 
         ret = snprintf(&output[offset],
                        length - offset,
-                       "Incoming frame rate from network: %.2f FPS\n"
-                       "Decoding frame rate: %.2f FPS\n"
-                       "Rendering frame rate: %.2f FPS\n",
+                       "rx %.0f  dec %.0f  ren %.0f\n",
                        stats.receivedFps,
                        stats.decodedFps,
                        stats.renderedFps);
@@ -926,9 +919,7 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
     if (stats.framesWithHostProcessingLatency > 0) {
         ret = snprintf(&output[offset],
                        length - offset,
-                       "Host processing latency min/max/average: %.1f/%.1f/%.1f ms\n",
-                       (float)stats.minHostProcessingLatency / 10,
-                       (float)stats.maxHostProcessingLatency / 10,
+                       "host %.1fms\n",
                        (float)stats.totalHostProcessingLatency / 10 / stats.framesWithHostProcessingLatency);
         if (ret < 0 || ret >= length - offset) {
             SDL_assert(false);
@@ -940,6 +931,7 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
 
     if (stats.renderedFrames != 0) {
         char rttString[32];
+        char bitrateString[40] = "";
 
         if (stats.lastRtt != 0) {
             snprintf(rttString, sizeof(rttString), "%u ms (variance: %u ms)", stats.lastRtt, stats.lastRttVariance);
@@ -948,20 +940,19 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
             snprintf(rttString, sizeof(rttString), "N/A");
         }
 
+        // Target bitrate lives on the session; the log-only path may not have one.
+        if (Session::get() != nullptr) {
+            snprintf(bitrateString, sizeof(bitrateString), "  br %d kbps",
+                     Session::get()->getCurrentBitrateKbps());
+        }
+
         ret = snprintf(&output[offset],
                        length - offset,
-                       "Frames dropped by your network connection: %.2f%%\n"
-                       "Frames dropped due to network jitter: %.2f%%\n"
-                       "Average network latency: %s\n"
-                       "Average decoding time: %.2f ms\n"
-                       "Average frame queue delay: %.2f ms\n"
-                       "Average rendering time (including monitor V-sync latency): %.2f ms\n",
+                       "drop %.1f%%  jit %.1f%%  net %s%s\n",
                        (float)stats.networkDroppedFrames / stats.totalFrames * 100,
                        (float)stats.pacerDroppedFrames / stats.decodedFrames * 100,
                        rttString,
-                       (double)(stats.totalDecodeTimeUs / 1000.0) / stats.decodedFrames,
-                       (double)(stats.totalPacerTimeUs / 1000.0) / stats.renderedFrames,
-                       (double)(stats.totalRenderTimeUs / 1000.0) / stats.renderedFrames);
+                       bitrateString);
         if (ret < 0 || ret >= length - offset) {
             SDL_assert(false);
             return;
@@ -1760,21 +1751,11 @@ void FFmpegVideoDecoder::writeBuffer(PLENTRY entry, int& offset)
         int nalStart, nalEnd;
         bool needsFixup;
 
-        // Find the old SPS NALU
-        if (find_nal_unit((uint8_t*)entry->data, entry->length, &nalStart, &nalEnd) <= 0) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Failed to find SPS");
-            h264_free(stream);
-            goto WriteUnmodifiedBuffer;
-        }
-
-        // Read the SPS. Pass it through unmodified if we fail to parse it.
-        if (read_nal_unit(stream, (uint8_t*)&entry->data[nalStart], nalEnd - nalStart) < 0) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Failed to read SPS");
-            h264_free(stream);
-            goto WriteUnmodifiedBuffer;
-        }
+        // Read the old NALU
+        find_nal_unit((uint8_t*)entry->data, entry->length, &nalStart, &nalEnd);
+        read_nal_unit(stream,
+                      (unsigned char *)&entry->data[nalStart],
+                      nalEnd - nalStart);
 
         SDL_assert(nalStart == 3 || nalStart == 4); // 3 or 4 byte Annex B start sequence
         SDL_assert(nalEnd == entry->length);
@@ -1807,18 +1788,8 @@ void FFmpegVideoDecoder::writeBuffer(PLENTRY entry, int& offset)
 
             // Copy the modified NALU data. This clobbers byte 0 and starts NALU data at byte 1.
             // Since it prepended one extra byte, subtract one from the returned length.
-            //
-            // Pass the SPS through unmodified if the write fails.
-            int writeLength = write_nal_unit(stream, (uint8_t*)&m_DecodeBuffer.data()[initialOffset + nalStart - 1],
-                                             MAX_SPS_EXTRA_SIZE + entry->length - nalStart);
-            if (writeLength < 0) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "Failed to write modified SPS");
-                h264_free(stream);
-                goto WriteUnmodifiedBuffer;
-            }
-
-            offset += writeLength - 1;
+            offset += write_nal_unit(stream, (uint8_t*)&m_DecodeBuffer.data()[initialOffset + nalStart - 1],
+                                     MAX_SPS_EXTRA_SIZE + entry->length - nalStart) - 1;
 
             // Copy the NALU prefix over from the original SPS
             memcpy(&m_DecodeBuffer.data()[initialOffset], entry->data, nalStart);
@@ -1849,7 +1820,6 @@ void FFmpegVideoDecoder::writeBuffer(PLENTRY entry, int& offset)
         h264_free(stream);
     }
     else {
-WriteUnmodifiedBuffer:
         // Write the buffer as-is
         memcpy(&m_DecodeBuffer.data()[offset],
                entry->data,
@@ -2053,6 +2023,68 @@ void FFmpegVideoDecoder::decoderThreadProc()
                     }
 
                     m_ActiveWndVideoStats.decodedFrames++;
+
+                    // Hand the luma plane to the automation bridge. Recognition only needs
+                    // greyscale, and for NV12/YUV420 data[0] already IS the Y plane, so
+                    // there is no colour conversion at all - just one memcpy of width*height
+                    // bytes instead of 4x that for BGRA. Converting with sws_scale used to
+                    // produce vertical banding because the chroma plane was reinterpreted
+                    // with the wrong layout.
+                    if (AutomationBridge::instance().needsFrame()) {
+                        AVFrame* swFrame = nullptr;
+                        AVFrame* src = frame;
+
+                        if (frame->hw_frames_ctx != nullptr) {
+                            swFrame = av_frame_alloc();
+                            // Request NV12 explicitly. D3D11VA lists BGRA among its
+                            // transfer formats and av_hwframe_transfer_data() picks the
+                            // first one, which would hand us a 4x larger RGB readback
+                            // instead of the luma plane we actually want.
+                            if (swFrame != nullptr) {
+                                swFrame->format = AV_PIX_FMT_NV12;
+                            }
+                            if (swFrame != nullptr &&
+                                    av_hwframe_transfer_data(swFrame, frame, 0) >= 0) {
+                                src = swFrame;
+                            }
+                            else {
+                                static int s_downloadFail = 0;
+                                if (++s_downloadFail % 50 == 1) {
+                                    AutomationBridge::debugLog(
+                                        "hw download failed #%d frameFmt=%d hwCtx=%p",
+                                        s_downloadFail, frame->format,
+                                        static_cast<void*>(frame->hw_frames_ctx));
+                                }
+                                av_frame_free(&swFrame);
+                                src = nullptr;
+                            }
+                        }
+
+                        if (src != nullptr &&
+                                src->data[0] != nullptr && src->linesize[0] > 0) {
+                            AutomationBridge::instance().submitFrame(
+                                src->data[0], src->width, src->height, src->linesize[0]);
+                        }
+                        else {
+                            static int s_noBuf = 0;
+                            if (++s_noBuf % 50 == 1) {
+                                AutomationBridge::debugLog(
+                                    "no buffer to submit #%d src=%p data0=%p linesize0=%d",
+                                    s_noBuf, static_cast<void*>(src),
+                                    src != nullptr ? static_cast<void*>(src->data[0]) : nullptr,
+                                    src != nullptr ? src->linesize[0] : -1);
+                            }
+                        }
+
+                        av_frame_free(&swFrame);
+                    }
+                    else {
+                        static int s_skip = 0;
+                        if (++s_skip % 300 == 1) {
+                            AutomationBridge::debugLog(
+                                "decoderThreadProc: needsFrame=false, skipped %d frames", s_skip);
+                        }
+                    }
 
                     // Queue the frame for rendering (or render now if pacer is disabled)
                     m_Pacer->submitFrame(frame);

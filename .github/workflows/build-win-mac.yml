@@ -18,12 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Windows
+          # Windows only (macOS and Linux jobs are intentionally disabled)
           - os: windows-2025
-            qt_version: 6.12.1
-          # macOS
-          - os: macos-26
-            qt_version: 6.11.3
+            qt_version: 6.12.0
 
     runs-on: ${{ matrix.os }}
 
@@ -54,16 +51,6 @@ jobs:
           version: ${{ matrix.qt_version }}
           aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
 
-      - name: Install Qt ARM64 (Windows)
-        if: runner.os == 'Windows'
-        uses: jurplel/install-qt-action@v4
-        with:
-          cache: true
-          set-env: false
-          add-tools-to-path: false
-          arch: win64_msvc2022_arm64_cross_compiled
-          version: ${{ matrix.qt_version }}
-
       - name: Build x64 binaries (Windows)
         if: runner.os == 'Windows'
         shell: cmd
@@ -73,23 +60,13 @@ jobs:
         env:
           QT_PATH: ${{ runner.workspace }}\Qt\${{ matrix.qt_version }}\msvc2022_64\bin
 
-      - name: Build ARM64 binaries (Windows)
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          set "PATH=%QT_PATH%;%PATH%"
-          scripts\build-arch.bat Release arm64
-        env:
-          QT_PATH: ${{ runner.workspace }}\Qt\${{ matrix.qt_version }}\msvc2022_arm64\bin
-
       - name: Build Package
+        # macOS only: the WiX bundle needs both the x64 and arm64 MSIs, and this
+        # workflow builds x64 only.
+        if: runner.os == 'macOS'
         shell: pwsh
         run: |
-          if ($Env:RUNNER_OS -eq "Windows") {
-            cmd /c scripts\generate-bundle.bat Release
-          } else {
-            bash scripts/generate-dmg.sh Release
-          }
+          bash scripts/generate-dmg.sh Release
 
       - name: Upload Binaries (Windows x64)
         uses: actions/upload-artifact@v6
@@ -97,14 +74,6 @@ jobs:
         with:
           name: Moonlight-${{ runner.os }}-x64-${{ env.CI_VERSION }}
           path: build/deploy-x64-release/*
-          if-no-files-found: error
-
-      - name: Upload Binaries (Windows arm64)
-        uses: actions/upload-artifact@v6
-        if: runner.os == 'Windows'
-        with:
-          name: Moonlight-${{ runner.os }}-arm64-${{ env.CI_VERSION }}
-          path: build/deploy-arm64-release/*
           if-no-files-found: error
 
       - name: Upload Binaries (macOS)

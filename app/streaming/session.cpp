@@ -1,5 +1,6 @@
 #include "session.h"
 #include "settings/streamingpreferences.h"
+#include "streaming/automation.h"
 #include "streaming/streamutils.h"
 #include "backend/richpresencemanager.h"
 
@@ -40,6 +41,7 @@
 #include <QGuiApplication>
 #include <QCursor>
 #include <QScreen>
+#include <QDateTime>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QQuickOpenGLUtils>
@@ -60,7 +62,9 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clRumbleTriggers,
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
-    Session::clSetAdaptiveTriggers
+    Session::clSetAdaptiveTriggers,
+    Session::clConnectionLossRateUpdate,
+    Session::clSetMouseCursor
 };
 
 Session* Session::s_ActiveSession;
@@ -196,6 +200,311 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
         s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
         break;
     }
+}
+
+void Session::clConnectionLossRateUpdate(int lossPercent, uint32_t samplePeriodMs)
+{
+    Session* session = s_ActiveSession;
+    if (session == nullptr) {
+        return;
+    }
+
+    Q_UNUSED(samplePeriodMs);
+
+    // This callback runs on the video receive thread. Hop to the session's
+    // thread before touching state. The context-object overload makes Qt drop
+    // the invocation if the session is destroyed before it is delivered.
+    QMetaObject::invokeMethod(session, [session, lossPercent]() {
+        session->handleLossRateSample(lossPercent);
+    }, Qt::QueuedConnection);
+}
+
+// Cursor shape cache lives outside the session: shapes change rarely and the
+// callback runs on the video receive thread.
+static std::uint32_t s_LastCursorHash = 0;
+static SDL_Cursor* s_LastCursor = nullptr;
+
+void Session::clSetMouseCursor(uint16_t width, uint16_t height, uint16_t hotspotX,
+                               uint16_t hotspotY, const uint8_t *rgba)
+{
+    // FNV-1a over the bitmap; a few shapes repeat constantly, so hashing keeps
+    // us from rebuilding cursors on every identical update.
+    std::uint32_t hash = 2166136261u;
+    const std::size_t size = (std::size_t) width * height * 4;
+    for (std::size_t i = 0; i < size; i++) {
+        hash = (hash ^ rgba[i]) * 16777619u;
+    }
+    if (hash == s_LastCursorHash) {
+        return;
+    }
+    s_LastCursorHash = hash;
+
+    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(
+        const_cast<std::uint8_t*>(rgba), width, height, 32, width * 4,
+        SDL_PIXELFORMAT_RGBA32);
+    if (surface == nullptr) {
+        return;
+    }
+
+    SDL_Cursor* cursor = SDL_CreateColorCursor(surface, hotspotX, hotspotY);
+    SDL_FreeSurface(surface);
+    if (cursor == nullptr) {
+        return;
+    }
+
+    SDL_SetCursor(cursor);
+    if (s_LastCursor != nullptr) {
+        SDL_FreeCursor(s_LastCursor);
+    }
+    s_LastCursor = cursor;
+}
+
+void Session::handleLossRateSample(int lossPercent)
+{
+    m_LastLossPercent = lossPercent;
+
+    // Keep the frame rate tier in sync even when the bitrate controller has no
+    // reason to move: this callback is the only thing in the session that fires
+    // on a fixed one-second cadence, and the dwell timer needs that cadence to
+    // expire promptly once a tier has settled.
+    updateFpsCapForBitrate();
+
+    // Loss on a shared or wireless link routinely sits at a few percent without
+    // harming interactive use. Treating 5% as congestion kept the controller in
+    // a permanent downshift on a healthy 7% link, pinning the bitrate at the
+    // floor. Raise the bar and let small residual loss still count as healthy.
+    constexpr int kLossThresholdPercent = 10;
+    constexpr int kSevereLossPercent = 30;
+    constexpr int kBadSamplesToDownshift = 3;   // ~3 s at a 1 s sample period
+    constexpr int kGoodSamplesToUpshift = 30;   // ~30 s at a 1 s sample period
+    constexpr qint64 kUpshiftCooldownMs = 10000;
+    constexpr qint64 kStartupWindowMs = 60000;
+    constexpr double kStartupDownshiftFactor = 0.5;
+    constexpr double kSteadyDownshiftFactor = 0.7;
+    constexpr double kRttDownshiftFactor = 0.8;
+    constexpr int kUpshiftStepPercent = 10;
+    // Floor and upshift step are user-tunable so the same build can behave like
+    // a remote-desktop client (low floor) or a game stream (high floor).
+    const int upsShiftStepMinKbps = qMax(50, m_Preferences->adaptiveUpshiftStepKbps);
+    const int absoluteMinBitrateKbps = qMax(50, m_Preferences->adaptiveMinBitrateKbps);
+
+    const int minBitrateKbps = qMin(absoluteMinBitrateKbps, m_UserBitrateKbps);
+
+    if (m_UserBitrateKbps <= minBitrateKbps) {
+        // Nothing to adapt: the user's bitrate is already at or below the floor.
+        return;
+    }
+
+    // RTT is an earlier congestion signal than packet loss: queuing delay rises
+    // before the queue actually overflows. Track the lowest RTT seen in this
+    // session, treat 1.25x of it as "above normal" and 2x as "congested".
+    uint32_t rttMs = 0;
+    uint32_t rttVarianceMs = 0;
+    const bool haveRtt = LiGetEstimatedRttInfo(&rttMs, &rttVarianceMs);
+    if (haveRtt && (m_BaselineRttMs == 0 || rttMs < m_BaselineRttMs)) {
+        m_BaselineRttMs = rttMs;
+    }
+
+    // A 5 ms floor keeps millisecond-scale jitter on a LAN from being read as
+    // queueing delay: a 1 ms baseline would otherwise treat 2 ms as congestion.
+    // Absolute thresholds, not a ratio against the baseline. On a LAN the
+    // baseline sits at 1 ms, so a ratio test called 2 ms congestion and the
+    // bitrate could never climb. Interactive use stays fine up to 200 ms.
+    constexpr uint32_t kRttAbnormalMs = 150;
+    constexpr uint32_t kRttCongestedMs = 200;
+
+    const bool rttAboveNormal = haveRtt && rttMs > kRttAbnormalMs;
+    const bool rttCongested = haveRtt && rttMs > kRttCongestedMs;
+    m_RttBadStreak = rttCongested ? m_RttBadStreak + 1 : 0;
+
+    if (lossPercent > kLossThresholdPercent) {
+        m_LossGoodStreak = 0;
+        m_LossBadStreak++;
+    }
+    else if (lossPercent <= 2) {
+        // The sampling window is 1 s. Anything up to 2% is indistinguishable
+        // from measurement noise on a healthy link, so let it count towards
+        // upshifting instead of requiring a perfectly clean window.
+        m_LossBadStreak = 0;
+        m_LossGoodStreak++;
+    }
+    else {
+        // Between 1% and 5%: neither bad enough to downshift nor good enough
+        // to upshift, so require a clean run in either direction.
+        m_LossBadStreak = 0;
+        m_LossGoodStreak = 0;
+    }
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool inStartup = (now - m_SessionStartMs) < kStartupWindowMs;
+
+    // Downshift with no cooldown: shedding bitrate fast is the whole point.
+    // A severe loss sample (>= 30%) acts immediately; otherwise three
+    // consecutive bad windows (1 s each) are required. RTT congestion uses a
+    // gentler factor because it may just be a transient queue build-up.
+    const bool severe = lossPercent >= kSevereLossPercent;
+    const bool lossDownshift = severe || m_LossBadStreak >= kBadSamplesToDownshift;
+    const bool rttDownshift = !lossDownshift && m_RttBadStreak >= kBadSamplesToDownshift;
+
+    // A link that cannot carry the initial rate at all produces a severe sample
+    // immediately. Halving from, say, 98 Mbps down to 2 Mbps takes six windows;
+    // jump to the floor once and let the ramp find the real ceiling instead.
+    if (severe && inStartup && !m_StartupFloorApplied && m_CurrentBitrateKbps > minBitrateKbps) {
+        m_StartupFloorApplied = true;
+        m_RampFromKbps = 0;
+        applyBitrateChange(minBitrateKbps);
+        return;
+    }
+
+    // If the link cannot sustain the last ramp step, go back to the rate that
+    // was working instead of stepping down from the newly raised value. Without
+    // this a failed fast ramp turns into a long sawtooth.
+    if (lossDownshift && m_RampFromKbps > 0 &&
+            m_RampFromKbps < m_CurrentBitrateKbps &&
+            (now - m_LastBitrateSwitchMs) < 5000) {
+        const int fallback = qMax(minBitrateKbps, m_RampFromKbps);
+        m_RampFromKbps = 0;
+        applyBitrateChange(fallback);
+        return;
+    }
+
+    if ((lossDownshift || rttDownshift) && m_CurrentBitrateKbps > minBitrateKbps) {
+        const double factor = lossDownshift ? (inStartup ? kStartupDownshiftFactor : kSteadyDownshiftFactor)
+                                            : kRttDownshiftFactor;
+        const int newBitrate = qMax(minBitrateKbps,
+                                    static_cast<int>(m_CurrentBitrateKbps * factor));
+        if (newBitrate < m_CurrentBitrateKbps) {
+            m_RampFromKbps = 0;
+            applyBitrateChange(newBitrate);
+            return;
+        }
+    }
+
+    // Upshift: ramp fast (x1.5) while far below the user setting, then switch
+    // to fine steps. The old +10% climb needed minutes to recover from a dip.
+    if (m_LossGoodStreak >= kGoodSamplesToUpshift &&
+            !rttAboveNormal &&
+            m_CurrentBitrateKbps < m_UserBitrateKbps &&
+            (now - m_LastBitrateSwitchMs) >= kUpshiftCooldownMs) {
+        const bool farFromTarget = m_CurrentBitrateKbps < m_UserBitrateKbps * 4 / 5;
+        const int step = farFromTarget ? m_CurrentBitrateKbps / 2
+                                       : qMax(upsShiftStepMinKbps,
+                                              m_CurrentBitrateKbps * kUpshiftStepPercent / 100);
+        const int newBitrate = qMin(m_UserBitrateKbps, m_CurrentBitrateKbps + step);
+        if (newBitrate > m_CurrentBitrateKbps) {
+            m_RampFromKbps = m_CurrentBitrateKbps;
+            applyBitrateChange(newBitrate);
+        }
+    }
+}
+
+void Session::applyBitrateChange(int newBitrateKbps)
+{
+    const int oldBitrate = m_CurrentBitrateKbps;
+    const int err = LiSendBitrateChange(newBitrateKbps);
+    if (err != 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Runtime bitrate change to %d kbps failed: %d",
+                    newBitrateKbps, err);
+        return;
+    }
+
+    m_CurrentBitrateKbps = newBitrateKbps;
+    m_LastBitrateSwitchMs = QDateTime::currentMSecsSinceEpoch();
+    m_LossBadStreak = 0;
+    m_LossGoodStreak = 0;
+    m_RttBadStreak = 0;
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Runtime bitrate changed: %d -> %d kbps (user setting: %d kbps)",
+                oldBitrate, newBitrateKbps, m_UserBitrateKbps);
+
+    // React immediately when a downshift crosses a tier. The per-sample call in
+    // handleLossRateSample() is only there to recover tiers when the bitrate
+    // sits still for long stretches.
+    updateFpsCapForBitrate();
+}
+
+void Session::updateFpsCapForBitrate()
+{
+    if (!m_Preferences->adaptiveFpsCapEnabled || m_FpsCapUnsupported) {
+        return;
+    }
+
+    if (m_ActiveVideoFrameRate <= 0 || m_UserBitrateKbps <= 0) {
+        return;
+    }
+
+    // Tiering keys off the ratio between the rate the controller currently
+    // allows and the rate the user asked for, never off absolute kbps. A fixed
+    // table stops meaning anything the moment the target moves from 3 Mbps to
+    // 50 Mbps; the ratio keeps the same tiers meaningful at any setting.
+    const int ratioPercent = m_CurrentBitrateKbps * 100 / m_UserBitrateKbps;
+
+    const int lowPercent = qBound(5, m_Preferences->adaptiveFpsLowPercent, 100);
+    const int midPercent = qBound(lowPercent, m_Preferences->adaptiveFpsMidPercent, 100);
+    const int highPercent = qBound(midPercent, m_Preferences->adaptiveFpsHighPercent, 100);
+
+    int targetPercent;
+    if (ratioPercent < 30) {
+        targetPercent = lowPercent;
+    }
+    else if (ratioPercent < 50) {
+        targetPercent = midPercent;
+    }
+    else if (ratioPercent < 80) {
+        targetPercent = highPercent;
+    }
+    else {
+        targetPercent = 100;
+    }
+
+    // Never ask for less than 5 fps: below that the display stops updating
+    // often enough to be usable and the bitrate controller will have bottomed
+    // out long before.
+    const int targetFps = qMax(5, m_ActiveVideoFrameRate * targetPercent / 100);
+
+    if (targetFps == m_CurrentFpsCap) {
+        m_PendingFpsCap = targetFps;
+        return;
+    }
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    // Tier edges and bitrate samples advance in lockstep, so a ratio hovering
+    // on a boundary would otherwise flip the cap every second. Require a new
+    // tier to hold for a few seconds before committing to it.
+    constexpr qint64 kFpsTierDwellMs = 3000;
+    if (targetFps != m_PendingFpsCap) {
+        m_PendingFpsCap = targetFps;
+        m_PendingFpsSinceMs = now;
+        return;
+    }
+
+    if (m_PendingFpsSinceMs != 0 && (now - m_PendingFpsSinceMs) < kFpsTierDwellMs) {
+        return;
+    }
+
+    const int err = LiSendFpsChange(targetFps);
+    if (err == -2) {
+        // Stock Sunshine has no 0x5508 handler. Give up permanently rather than
+        // retrying a message the host will never accept.
+        m_FpsCapUnsupported = true;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Runtime FPS cap is not supported by this host; frame rate tiering disabled");
+        return;
+    }
+    else if (err != 0) {
+        // Transmission failed. Leave m_CurrentFpsCap alone so the next sample
+        // retries instead of silently pretending the cap was applied.
+        return;
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Runtime FPS cap changed: %d -> %d fps (bitrate %d/%d kbps = %d%%)",
+                m_CurrentFpsCap, targetFps, m_CurrentBitrateKbps, m_UserBitrateKbps, ratioPercent);
+
+    m_CurrentFpsCap = targetFps;
 }
 
 void Session::clSetHdrMode(bool enabled)
@@ -346,6 +655,13 @@ int Session::drSetup(int videoFormat, int width, int height, int frameRate, void
     s_ActiveSession->m_ActiveVideoWidth = width;
     s_ActiveSession->m_ActiveVideoHeight = height;
     s_ActiveSession->m_ActiveVideoFrameRate = frameRate;
+
+    // Start at full frame rate: tiering only ever lowers it once the bitrate
+    // controller has actually had to give up bandwidth.
+    s_ActiveSession->m_CurrentFpsCap = frameRate;
+    s_ActiveSession->m_PendingFpsCap = frameRate;
+    s_ActiveSession->m_PendingFpsSinceMs = 0;
+    s_ActiveSession->m_FpsCapUnsupported = false;
 
     // Defer decoder setup until we've started streaming so we
     // don't have to hide and show the SDL window (which seems to
@@ -579,6 +895,16 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_MouseEmulationRefCount(0),
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
+      m_UserBitrateKbps(0),
+      m_CurrentBitrateKbps(0),
+      m_LossBadStreak(0),
+      m_LossGoodStreak(0),
+      m_LastBitrateSwitchMs(0),
+      m_SessionStartMs(0),
+      m_CurrentFpsCap(0),
+      m_PendingFpsCap(0),
+      m_PendingFpsSinceMs(0),
+      m_FpsCapUnsupported(false),
       m_AsyncConnectionSuccess(false),
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
@@ -840,8 +1166,9 @@ bool Session::initialize(QQuickWindow* qtWindow)
             // to allow decoding via VideoToolbox on macOS. Since we don't
             // have fixup code for HEVC, just avoid it if GFE is too old.
             QVector<int> gfeVersion = NvHTTP::parseQuad(m_Computer->gfeVersion);
-            if (gfeVersion.value(0) < 3 ||
-                (gfeVersion.value(0) == 3 && gfeVersion.value(1) < 11)) {
+            if (gfeVersion.isEmpty() || // Very old versions don't have GfeVersion at all
+                    gfeVersion[0] < 3 ||
+                    (gfeVersion[0] == 3 && gfeVersion[1] < 11)) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                             "Disabling HEVC on macOS due to old GFE version");
                 m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_H265);
@@ -1287,6 +1614,9 @@ private:
         // LiStartConnection() and LiStopConnection().
         SDL_assert(m_Session->m_VideoDecoder == nullptr);
 
+        // Tear the automation bridge down before the connection state goes away.
+        AutomationBridge::instance().stop();
+
         // Finish cleanup of the connection state
         LiStopConnection();
 
@@ -1307,11 +1637,7 @@ private:
 
         // Exit the entire program if requested
         if (m_Session->m_ShouldExit) {
-            if (QCoreApplication* app = QCoreApplication::instance()) {
-                QMetaObject::invokeMethod(app, []() {
-                    QCoreApplication::quit();
-                }, Qt::QueuedConnection);
-            }
+            QCoreApplication::instance()->quit();
         }
     }
 
@@ -1366,48 +1692,34 @@ void Session::getWindowDimensions(int& x, int& y,
         }
     }
 
-    // Get the usable display bounds
     SDL_Rect usableBounds;
-    if (SDL_GetDisplayUsableBounds(displayIndex, &usableBounds) != 0) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                     "SDL_GetDisplayUsableBounds() failed: %s",
-                     SDL_GetError());
-        SDL_zero(usableBounds);
-    }
-
-    // Use the usable display bounds if they are valid
-    if (usableBounds.w != 0 &&
-            WMUtils::hasDisplayUsableBounds() &&
-            m_StreamConfig.width <= usableBounds.w &&
+    if (SDL_GetDisplayUsableBounds(displayIndex, &usableBounds) == 0) {
+        // If the stream resolution fits within the usable display area, use it directly
+        if (m_StreamConfig.width <= usableBounds.w &&
             m_StreamConfig.height <= usableBounds.h) {
-        // We fit pixel-perfect in the usable area, so don't scale at all
-        width = m_StreamConfig.width;
-        height = m_StreamConfig.height;
-    }
-    else if (usableBounds.w != 0 || SDL_GetDisplayBounds(displayIndex, &usableBounds) == 0) {
-        // Otherwise, use 80% of usable bounds and preserve aspect ratio
-        SDL_Rect src, dst;
-        src.x = src.y = dst.x = dst.y = 0;
-        src.w = m_StreamConfig.width;
-        src.h = m_StreamConfig.height;
+            width = m_StreamConfig.width;
+            height = m_StreamConfig.height;
+        } else {
+            // Otherwise, use 80% of usable bounds and preserve aspect ratio
+            SDL_Rect src, dst;
+            src.x = src.y = dst.x = dst.y = 0;
+            src.w = m_StreamConfig.width;
+            src.h = m_StreamConfig.height;
 
-        dst.w = ((int)(usableBounds.w * 0.80f)) & ~0x1;  // even width
-        dst.h = ((int)(usableBounds.h * 0.80f)) & ~0x1;  // even height
+            dst.w = ((int)(usableBounds.w * 0.80f)) & ~0x1;  // even width
+            dst.h = ((int)(usableBounds.h * 0.80f)) & ~0x1;  // even height
 
-        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+            StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
 
-        // Only scale the size down, never up
-        if (m_StreamConfig.width >= dst.w || m_StreamConfig.height >= dst.h) {
             width = dst.w;
             height = dst.h;
         }
-        else {
-            width = m_StreamConfig.width;
-            height = m_StreamConfig.height;
-        }
     }
     else {
-        // Oh well, hope for the best
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "SDL_GetDisplayUsableBounds() failed: %s",
+                     SDL_GetError());
+
         width = m_StreamConfig.width;
         height = m_StreamConfig.height;
     }
@@ -1720,6 +2032,21 @@ bool Session::startConnectionAsync()
                                                                          false);
     }
 
+    // Start runtime bitrate adaptation at the user's configured bitrate. The
+    // host is already encoding at this value, so no initial message is needed.
+    m_UserBitrateKbps = m_StreamConfig.bitrate;
+    m_CurrentBitrateKbps = m_UserBitrateKbps;
+    m_LossBadStreak = 0;
+    m_LossGoodStreak = 0;
+    m_BaselineRttMs = 0;
+    m_RttBadStreak = 0;
+    m_RampFromKbps = 0;
+    m_StartupFloorApplied = false;
+    m_LastLossPercent = -1;
+    m_LastSamplePeriodMs = 0;
+    m_LastBitrateSwitchMs = 0;
+    m_SessionStartMs = QDateTime::currentMSecsSinceEpoch();
+
     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                 &m_VideoCallbacks, &m_AudioCallbacks,
                                 NULL, 0, NULL, 0);
@@ -1730,6 +2057,11 @@ bool Session::startConnectionAsync()
     }
 
     emit connectionStarted();
+
+    // Bring up the automation bridge now that the stream is live: it exposes the
+    // decoded frames and accepts synthetic clicks over named pipes.
+    AutomationBridge::instance().start();
+
     return true;
 }
 
