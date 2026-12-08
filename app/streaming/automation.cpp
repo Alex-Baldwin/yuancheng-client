@@ -313,10 +313,8 @@ void AutomationBridge::inputClientLoop() {
                 const int upRet = LiSendTouchEvent(
                     LI_TOUCH_EVENT_UP, 0, nx, ny, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
 
-                debugLog("click(touch) x=%d y=%d hold=%d ref=%dx%d norm=%.4f,%.4f "
-                         "down=%d up=%d hostFeatures=0x%08X frame=%dx%d",
-                         x, y, holdMs, refW, refH, nx, ny, downRet, upRet,
-                         hostFlags, m_FrameW, m_FrameH);
+                debugLog("touch x=%d y=%d down=%d up=%d norm=%.4f,%.4f host=0x%08X frame=%dx%d",
+                         x, y, downRet, upRet, nx, ny, hostFlags, m_FrameW, m_FrameH);
             }
             else {
                 const int posRet = LiSendMousePositionEvent(
@@ -327,10 +325,9 @@ void AutomationBridge::inputClientLoop() {
                 Sleep(holdMs);
                 const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
 
-                debugLog("click(mouse) x=%d y=%d hold=%d ref=%dx%d pos=%d press=%d release=%d "
-                         "hostFeatures=0x%08X frame=%dx%d",
-                         x, y, holdMs, refW, refH, posRet, pressRet, releaseRet,
-                         hostFlags, m_FrameW, m_FrameH);
+                debugLog("mouse x=%d y=%d pos=%d press=%d release=%d host=0x%08X frame=%dx%d",
+                         x, y, posRet, pressRet, releaseRet, hostFlags,
+                         m_FrameW, m_FrameH);
             }
         }
 
