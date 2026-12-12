@@ -383,6 +383,10 @@ void AutomationBridge::inputClientLoop() {
                 debugLog("mouse x=%d y=%d pos=%d press=%d release=%d host=0x%08X frame=%dx%d",
                          x, y, posRet, pressRet, releaseRet, hostFlags,
                          m_FrameW, m_FrameH);
+            }
+        }
+
+        CloseHandle(h);
     }
 }
 
