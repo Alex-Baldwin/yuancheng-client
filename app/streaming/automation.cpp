@@ -97,7 +97,7 @@ bool AutomationBridge::needsFrame() const {
     const bool running = m_Running.load();
     const bool connected = m_ClientConnected.load();
     static int s_probeCount = 0;
-    if ((++s_probeCount % 100) == 1) {
+    if ((++s_probeCount % 2000) == 1) {
         debugLog("needsFrame #%d: running=%d connected=%d",
                  s_probeCount, running ? 1 : 0, connected ? 1 : 0);
     }
@@ -136,6 +136,7 @@ void AutomationBridge::submitFrame(const uint8_t* data, int width, int height, i
 
 void AutomationBridge::frameServerLoop() {
     const std::string pipe = framePipeName();
+    debugLog("frame: loop enter");
 
     while (m_Running) {
         HANDLE h = CreateNamedPipeA(
@@ -144,18 +145,21 @@ void AutomationBridge::frameServerLoop() {
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
+            debugLog("frame: create failed err=%lu", GetLastError());
             Sleep(500);
             continue;
         }
 
         BOOL ok = ConnectNamedPipe(h, nullptr) ||
                   GetLastError() == ERROR_PIPE_CONNECTED;
+        debugLog("frame: connect ok=%d err=%lu", ok ? 1 : 0, ok ? 0UL : GetLastError());
         if (!ok) {
             CloseHandle(h);
             Sleep(200);
             continue;
         }
         m_ClientConnected.store(true);
+        debugLog("frame: connected=true");
 
         auto* cs = static_cast<CRITICAL_SECTION*>(m_FrameLock);
         bool alive = true;
@@ -230,9 +234,13 @@ void AutomationBridge::frameServerLoop() {
             delete[] snapshot;
         }
 
+        debugLog("frame: inner exit alive=%d running=%d", alive ? 1 : 0,
+                 m_Running.load() ? 1 : 0);
         m_ClientConnected.store(false);
+        debugLog("frame: connected=false");
         DisconnectNamedPipe(h);
         CloseHandle(h);
+        debugLog("frame: disconnected, rebuild");
     }
 }
 
@@ -277,37 +285,104 @@ void AutomationBridge::inputClientLoop() {
             continue;
         }
 
-        int32_t cmd[3];
+        // 协议：5 个 int32
+        //   cmd[0] = 1 点击：{1, x, y, holdMs, 0}
+        //   cmd[0] = 2 拖动：{2, x1, y1, x2, y2}
+        int32_t cmd[5];
         while (m_Running) {
             DWORD got = 0;
             if (!ReadFile(h, cmd, sizeof(cmd), &got, nullptr) || got != sizeof(cmd)) {
-                break;             // 外部断开
+                break;             // 外部断开，或协议版本不一致
             }
 
-            const int x = cmd[0];
-            const int y = cmd[1];
-            const int holdMs = cmd[2] > 0 ? cmd[2] : 150;
+            const int kind = cmd[0];
+            const bool isDrag = (kind == 2);
+
+            const int x = cmd[1];
+            const int y = cmd[2];
+            const int holdMs = (!isDrag && cmd[3] > 0) ? cmd[3] : 150;
+            const int x2 = isDrag ? cmd[3] : 0;
+            const int y2 = isDrag ? cmd[4] : 0;
 
             // 参考尺寸用当前视频分辨率，服务端会按比例换取真实屏幕坐标
             const int refW = m_FrameW > 0 ? m_FrameW : 2560;
             const int refH = m_FrameH > 0 ? m_FrameH : 1070;
 
-            const int posRet = LiSendMousePositionEvent(
-                static_cast<short>(x), static_cast<short>(y),
-                static_cast<short>(refW), static_cast<short>(refH));
-            Sleep(12);
-            const int pressRet = LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-            Sleep(holdMs);
-            const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+            const uint32_t hostFlags = LiGetHostFeatureFlags();
+            // 归一化坐标必须是浮点除法：int/int 会截断成 0，触点会钉在左上角
+            const float nx = static_cast<float>(x) / static_cast<float>(refW);
+            const float ny = static_cast<float>(y) / static_cast<float>(refH);
+            const float nx2 = static_cast<float>(x2) / static_cast<float>(refW);
+            const float ny2 = static_cast<float>(y2) / static_cast<float>(refH);
 
-            debugLog("click x=%d y=%d hold=%d ref=%dx%d pos=%d press=%d release=%d "
-                     "hostFeatures=0x%08X frame=%dx%d",
-                     x, y, holdMs, refW, refH, posRet, pressRet, releaseRet,
-                     static_cast<unsigned>(LiGetHostFeatureFlags()),
-                     m_FrameW, m_FrameH);
-        }
+            if (isDrag) {
+                // 拖动：DOWN -> MOVE x N -> UP
+                const int kSteps = 12;
+                const int kStepMs = 16;
 
-        CloseHandle(h);
+                if (hostFlags & LI_FF_PEN_TOUCH_EVENTS) {
+                    LiSendTouchEvent(LI_TOUCH_EVENT_DOWN, 0, nx, ny,
+                                     1.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+                    Sleep(20);
+                    for (int i = 1; i <= kSteps; ++i) {
+                        const float t = static_cast<float>(i) / kSteps;
+                        const float mx = nx + (nx2 - nx) * t;
+                        const float my = ny + (ny2 - ny) * t;
+                        LiSendTouchEvent(LI_TOUCH_EVENT_MOVE, 0, mx, my,
+                                         1.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+                        Sleep(kStepMs);
+                    }
+                    Sleep(30);
+                    const int upRet = LiSendTouchEvent(LI_TOUCH_EVENT_UP, 0, nx2, ny2,
+                                                       0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+                    debugLog("touch_drag %d,%d -> %d,%d up=%d host=0x%08X",
+                             x, y, x2, y2, upRet, hostFlags);
+                }
+                else {
+                    // 无触摸支持：用绝对鼠标 + 按住左键拖
+                    LiSendMousePositionEvent(static_cast<short>(x), static_cast<short>(y),
+                                             static_cast<short>(refW), static_cast<short>(refH));
+                    Sleep(20);
+                    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+                    for (int i = 1; i <= kSteps; ++i) {
+                        const float t = static_cast<float>(i) / kSteps;
+                        LiSendMousePositionEvent(
+                            static_cast<short>(x + (x2 - x) * t),
+                            static_cast<short>(y + (y2 - y) * t),
+                            static_cast<short>(refW), static_cast<short>(refH));
+                        Sleep(kStepMs);
+                    }
+                    Sleep(30);
+                    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+                    debugLog("mouse_drag %d,%d -> %d,%d host=0x%08X",
+                             x, y, x2, y2, hostFlags);
+                }
+                continue;
+            }
+
+            if (hostFlags & LI_FF_PEN_TOUCH_EVENTS) {
+                // 触摸路径不移动系统光标，按下/抬起之间不需要额外的位置同步
+                const int downRet = LiSendTouchEvent(
+                    LI_TOUCH_EVENT_DOWN, 0, nx, ny, 1.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+                Sleep(holdMs);
+                const int upRet = LiSendTouchEvent(
+                    LI_TOUCH_EVENT_UP, 0, nx, ny, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+
+                debugLog("touch x=%d y=%d down=%d up=%d norm=%.4f,%.4f host=0x%08X frame=%dx%d",
+                         x, y, downRet, upRet, nx, ny, hostFlags, m_FrameW, m_FrameH);
+            }
+            else {
+                const int posRet = LiSendMousePositionEvent(
+                    static_cast<short>(x), static_cast<short>(y),
+                    static_cast<short>(refW), static_cast<short>(refH));
+                Sleep(12);
+                const int pressRet = LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+                Sleep(holdMs);
+                const int releaseRet = LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+
+                debugLog("mouse x=%d y=%d pos=%d press=%d release=%d host=0x%08X frame=%dx%d",
+                         x, y, posRet, pressRet, releaseRet, hostFlags,
+                         m_FrameW, m_FrameH);
     }
 }
 
