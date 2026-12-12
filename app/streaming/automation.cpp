@@ -291,18 +291,8 @@ void AutomationBridge::inputClientLoop() {
         int32_t cmd[5];
         while (m_Running) {
             DWORD got = 0;
-            if (!ReadFile(h, cmd, sizeof(cmd), &got, nullptr)) {
+            if (!ReadFile(h, cmd, sizeof(cmd), &got, nullptr) || got != sizeof(cmd)) {
                 break;             // 外部断开
-            }
-            if (got == 12) {
-                // 旧协议 {x, y, hold}：当普通点击处理。
-                // 兼容旧工具可以避免"长度不符就关管道"导致点击全部失败。
-                cmd[3] = cmd[2];   // holdMs
-                cmd[2] = cmd[1];   // y
-                cmd[1] = cmd[0];   // x
-                cmd[0] = 1;        // kind = 点击
-            } else if (got != sizeof(cmd)) {
-                break;             // 协议对不上，等外部重连
             }
 
             const int kind = cmd[0];
