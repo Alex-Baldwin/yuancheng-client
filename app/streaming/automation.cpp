@@ -317,8 +317,10 @@ void AutomationBridge::inputClientLoop() {
 
             if (isDrag) {
                 // 拖动：DOWN -> MOVE x N -> UP
-                const int kSteps = 12;
-                const int kStepMs = 16;
+                // 拖动节奏：12x16=192ms 太快，游戏跟不上手势，列表滚不到位。
+                // 改成 20x24≈480ms，加上按下/抬起的等待约 0.53s。
+                const int kSteps = 20;
+                const int kStepMs = 24;
 
                 if (hostFlags & LI_FF_PEN_TOUCH_EVENTS) {
                     LiSendTouchEvent(LI_TOUCH_EVENT_DOWN, 0, nx, ny,
